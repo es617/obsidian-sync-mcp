@@ -320,7 +320,8 @@ export class LocalVault implements VaultBackend {
         const entries: string[] = [];
         try {
             for await (const entry of glob("**/*.md", { cwd: searchDir })) {
-                const full = folder ? `${folder}${entry}` : entry;
+                // glob answers with the platform's separator; paths use '/'.
+                const full = folder ? `${folder}${entry.split(sep).join("/")}` : entry.split(sep).join("/");
                 if (!isValidNotePath(full)) continue;
                 entries.push(full);
             }

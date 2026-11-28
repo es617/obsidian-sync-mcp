@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- **A backslash in a path could get around `WRITE_FOLDERS` in local mode.** On macOS and Linux, `MCP\x.md` passed the check for `MCP/` but was saved as a file named `MCP\x.md` at the vault root, and `Raw\a.md` could stand in for an existing create-only `Raw/a.md`. Note and attachment paths with a backslash are now refused in every mode (Obsidian doesn't allow it in names either); use `/`. Local-mode listings on Windows now report paths with `/`.
+
 ## 0.14.0
 
 ### Features
