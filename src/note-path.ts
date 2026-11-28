@@ -39,6 +39,9 @@ const RESERVED_ROOT_FILES = new Set([
     "flag_fetch.md",
 ]);
 
+/** The answer to a folder argument with a backslash, which vaultPathShapeProblem refuses in paths. */
+export const BACKSLASH_FOLDER_MESSAGE = "Invalid folder: use '/' to separate folders (backslashes are not allowed).";
+
 /**
  * The rules every vault path must pass, note or attachment: vault-relative,
  * no `..`, no leading `/`, no `:`, no NUL, no `\`, no empty segment and no

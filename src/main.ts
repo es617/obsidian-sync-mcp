@@ -1,5 +1,5 @@
 import { FastMCP } from "fastmcp";
-import { join } from "path";
+import { join, sep } from "path";
 import { createHash } from "crypto";
 import { watch, readFileSync, statSync } from "fs";
 import { stat } from "fs/promises";
@@ -355,7 +355,7 @@ if (VAULT_PATH) {
     const pending = new Map<string, ReturnType<typeof setTimeout>>();
     fsWatcher = watch(VAULT_PATH, { recursive: true }, (event, filename) => {
         if (!filename) return;
-        const changedPath = filename.replace(/\\/g, "/");
+        const changedPath = filename.split(sep).join("/");
         if (ATTACHMENTS_ENABLED && isValidAttachmentPath(changedPath)) {
             if (pending.has(changedPath)) clearTimeout(pending.get(changedPath)!);
             pending.set(changedPath, setTimeout(() => handleAttachmentChange(changedPath), 100));

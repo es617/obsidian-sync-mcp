@@ -117,6 +117,13 @@ describe("WRITE_FOLDERS permissions on note tools", () => {
         assert.equal(await vault.readNote("MCP/a.md"), "a");
     });
 
+    it("refuses a folder with a backslash in list_notes and search_notes", async () => {
+        const { call } = await setup("MCP");
+        const msg = "Invalid folder: use '/' to separate folders (backslashes are not allowed).";
+        assert.equal(await call("list_notes", { folder: "MCP\\sub" }), msg);
+        assert.equal(await call("search_notes", { terms: ["x"], folder: "MCP\\sub" }), msg);
+    });
+
     it("create-only: write_note creates new notes but never overwrites", async () => {
         const { vault, call } = await setup("MCP,Raw:create");
         assert.match(await call("write_note", { path: "Raw/a.md", content: "v1" }), /Note saved: Raw\/a.md/);

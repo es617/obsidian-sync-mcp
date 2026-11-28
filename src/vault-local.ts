@@ -315,7 +315,7 @@ export class LocalVault implements VaultBackend {
     }
 
     async listNotesWithMtime(folder?: string): Promise<NoteListing[]> {
-        if (folder && !folder.endsWith("/") && !folder.endsWith("\\")) folder += "/";
+        if (folder && !folder.endsWith("/")) folder += "/";
         const searchDir = folder ? await this.safePath(folder) : this.root;
         const entries: string[] = [];
         try {
@@ -424,7 +424,7 @@ export class LocalVault implements VaultBackend {
         try {
             // Dot-folders (.obsidian, .trash, .git) are never attachments; skip them while walking.
             for await (const entry of glob("**/*", { cwd: this.root, exclude: (p: any) => String(typeof p === "string" ? p : p.name).split(/[/\\]/).some((seg: string) => seg.startsWith(".")) })) {
-                const path = entry.replace(/\\/g, "/");
+                const path = entry.split(sep).join("/");
                 if (!isValidAttachmentPath(path)) continue;
                 try {
                     // A symlink out of the vault would leak the target's name and

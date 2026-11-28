@@ -83,10 +83,10 @@ function folderShapeProblem(folder: string): string | null {
 /**
  * Spell a path the way the backends resolve it, or null for traversal.
  *
- * LiveSync turns '\' into '/' and collapses repeated slashes before it derives
- * a document id, and Windows treats '\' as a separator. The matcher must see the
- * same folders, or "Raw\a.md" would be judged by the root rule while naming the
- * existing Raw/a.md.
+ * The backends refuse a backslash in a note or attachment path (note-path.ts),
+ * so a path with one never reaches a write. Reading '\' as '/' here is kept as
+ * a conservative second line: if one ever got through, it would be judged by
+ * the folder it names on Windows, not by the root rule.
  */
 function normalizePath(path: string): string | null {
     const normalized = path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\//, "");
