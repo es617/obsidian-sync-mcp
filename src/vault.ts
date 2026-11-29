@@ -10,6 +10,7 @@ import type { FilePathWithPrefix } from "../lib/livesync-commonlib/src/common/ty
 import type { MetaEntry } from "../lib/livesync-commonlib/src/API/DirectFileManipulatorV2.ts";
 import { isPathProbablyObfuscated, decrypt } from "octagonal-wheels/encryption/encryption";
 import { clearHandlers } from "../lib/livesync-commonlib/src/replication/SyncParamsHandler.ts";
+import { LiveSyncError } from "../lib/livesync-commonlib/src/common/LSError.ts";
 import { PouchDB } from "../lib/livesync-commonlib/src/pouchdb/pouchdb-http.ts";
 import { inspectDatabasePathIdentity, type PathIdentityInspection } from "../lib/livesync-commonlib/src/pouchdb/pathIdentityCompatibility.ts";
 import type { EntryDoc } from "../lib/livesync-commonlib/src/common/types.ts";
@@ -48,6 +49,25 @@ class WriteNotStoredError extends Error {
         super(`CouchDB did not store the write to ${path}`);
         this.name = "WriteNotStoredError";
     }
+}
+
+/**
+ * Whether a failed revision-checked put certainly stored nothing, judged from
+ * the error alone. The library writes a note's chunks first and its metadata
+ * (the revision) last, with one PUT:
+ * - WriteNotStoredError: the library answered false, which it does only for a
+ *   409 or for a chunk write that failed before the metadata PUT; the loop has
+ *   already ruled out the 409.
+ * - LiveSyncError: thrown by the chunk write (a _bulk_docs over CouchDB's
+ *   max_http_request_size, say), so the metadata PUT was never sent. Its
+ *   status is always 500 whatever the cause, so the class decides, not the status.
+ * - 413: CouchDB refused the metadata PUT for size without storing it.
+ * Anything else, a 5xx, a timeout or a dropped connection included, may have
+ * been stored, or may still be, after the answer.
+ */
+function storedNothing(err: unknown): boolean {
+    if (err instanceof WriteNotStoredError || err instanceof LiveSyncError) return true;
+    return typeof err === "object" && err !== null && (err as { status?: unknown }).status === 413;
 }
 
 interface GroupMember {
@@ -112,7 +132,12 @@ export class Vault implements VaultBackend {
     private pathNormalizationVersion: 0 | 1 = 0;
     /** Per-document lock: makes an existence check and the write after it one step, and orders this server's own retries (see updateNote). */
     private docLock = new KeyedLock();
-    /** Unpinned updateNote calls waiting for the next group write of their document (see updateNote). */
+    /**
+     * Unpinned updateNote calls waiting for the next group write, by path as
+     * the caller spelled it (see updateNote). Two spellings of one document on
+     * a case-insensitive vault are two queues that take turns on its lock, so
+     * each edit is written under its own spelling.
+     */
     private pendingUpdates = new Map<string, PendingUpdate[]>();
 
     constructor(config: VaultConfig) {
@@ -461,19 +486,19 @@ export class Vault implements VaultBackend {
         // write. Fewer rounds per edit means fewer chances to lose a round to
         // another instance. CouchDB's revision check still orders every write.
         return await new Promise<UpdateResult>((resolve, reject) => {
-            const queue = this.pendingUpdates.get(id);
+            const queue = this.pendingUpdates.get(path);
             const entry: PendingUpdate = { apply, maxAttempts: Math.max(1, maxAttempts), minRetryMs, resolve, reject };
             if (queue) {
                 queue.push(entry);
                 return;
             }
-            this.pendingUpdates.set(id, [entry]);
+            this.pendingUpdates.set(path, [entry]);
             void this.drainUpdates(path, id);
         });
     }
 
     /**
-     * Write the queued edits of one document, up to MAX_GROUP per write, until
+     * Write the queued edits of one path, up to MAX_GROUP per write, until
      * the queue is empty. Never rejects: should anything here throw, the group
      * in flight and every edit still queued are rejected with it and the queue
      * is dropped, so no caller waits forever and later edits start afresh.
@@ -483,42 +508,43 @@ export class Vault implements VaultBackend {
         try {
             for (;;) {
                 await this.docLock.run([id], async () => {
-                    group = (this.pendingUpdates.get(id) ?? []).splice(0, MAX_GROUP);
+                    group = (this.pendingUpdates.get(path) ?? []).splice(0, MAX_GROUP);
                     if (group.length > 0) await this.writeGroup(path, id, group);
                 });
                 group = [];
-                const queue = this.pendingUpdates.get(id);
+                const queue = this.pendingUpdates.get(path);
                 if (!queue || queue.length === 0) {
-                    this.pendingUpdates.delete(id);
+                    this.pendingUpdates.delete(path);
                     return;
                 }
             }
         } catch (err) {
             // Settling a member twice is a no-op, so members already answered are safe here.
-            const stranded = [...group, ...(this.pendingUpdates.get(id) ?? [])];
-            this.pendingUpdates.delete(id);
+            const stranded = [...group, ...(this.pendingUpdates.get(path) ?? [])];
+            this.pendingUpdates.delete(path);
             for (const member of stranded) member.reject(err);
         }
     }
 
     /**
      * Write one group and answer its members, under the document's lock. When
-     * the group's write fails for a reason other than a revision conflict (too
-     * large for CouchDB, say) and the note is provably still where it was, the
-     * failure can't be pinned on one member, so each member is written on its
-     * own instead, in arrival order: only the edits that fail by themselves are
-     * refused, as when every edit was its own write. A missing note and an
-     * exhausted retry budget are facts about the note, not about one member,
-     * and are answered to the whole group.
+     * CouchDB certainly stored nothing of the group's write (see
+     * storedNothing), the failure can't be pinned on one member, so each
+     * member is written on its own instead, in arrival order: only the edits
+     * that fail by themselves are refused, as when every edit was its own
+     * write. Any other failure (a 5xx, a timeout, a lost response) may still
+     * land, and writing the members again would apply them twice, so every
+     * member gets the error, as when every edit was its own write. A missing
+     * note and an exhausted retry budget are facts about the note, not about
+     * one member, and are answered to the whole group.
      */
     private async writeGroup(path: string, id: DocumentID, group: PendingUpdate[]): Promise<void> {
-        const attempt: { base?: string } = {};
         let results: GroupResult[];
         try {
-            results = await this.applyGroup(path, id, group, { progress: attempt });
+            results = await this.applyGroup(path, id, group);
         } catch (err) {
-            if (group.length > 1 && !(err instanceof NoteNotFoundError || err instanceof UpdateRetriesExhaustedError) && (await this.stillAt(path, attempt.base))) {
-                if (debugLog) console.log(`[vault] group write of ${group.length} edits failed (${err instanceof Error ? err.message : String(err)}), writing them one at a time`);
+            if (group.length > 1 && storedNothing(err)) {
+                if (debugLog) console.log(`[vault] group write of ${group.length} edits was not stored (${err instanceof Error ? err.message : String(err)}), writing them one at a time`);
                 // Each member is answered as its own write lands.
                 for (const member of group) await this.writeGroup(path, id, [member]);
                 return;
@@ -527,21 +553,6 @@ export class Vault implements VaultBackend {
             return;
         }
         group.forEach((member, i) => (results[i].error ? member.reject(results[i].error) : member.resolve(results[i].value!)));
-    }
-
-    /**
-     * Whether the note is still at `base`, the revision a failed write was based
-     * on: then nothing of that write was stored. A put that threw may still have
-     * landed, and re-applying its edits on top would write them twice.
-     */
-    private async stillAt(path: string, base: string | undefined): Promise<boolean> {
-        if (base === undefined) return false;
-        try {
-            const now = await this.manipulator.get(path as FilePathWithPrefix, true);
-            return !!now && now._rev === base;
-        } catch {
-            return false;
-        }
     }
 
     /**
@@ -554,14 +565,13 @@ export class Vault implements VaultBackend {
      * largest member's, shared by the group. `readText: false` is a blind
      * overwrite (write_note): only the revision is fetched, `apply` gets "",
      * and since its result doesn't depend on the old text, retrying it is
-     * always safe. `progress.base` is left at the base revision of the last
-     * put tried.
+     * always safe.
      */
     private async applyGroup(
         path: string,
         id: DocumentID,
         group: GroupMember[],
-        { expectedRevision, readText = true, progress = {} }: { expectedRevision?: string; readText?: boolean; progress?: { base?: string } } = {},
+        { expectedRevision, readText = true }: { expectedRevision?: string; readText?: boolean } = {},
     ): Promise<GroupResult[]> {
         const allowed = Math.max(...group.map((m) => m.maxAttempts));
         const minRetryMs = Math.max(...group.map((m) => m.minRetryMs));
@@ -571,9 +581,12 @@ export class Vault implements VaultBackend {
             clearHandlers();
             const entry = await this.manipulator.get(path as FilePathWithPrefix, !readText);
             if (!entry || !entry._rev || (readText && (!("data" in entry) || !Array.isArray(entry.data)))) throw new NoteNotFoundError(path);
-            // The library answers false both for a 409 and for a write it could
-            // not store at all. After a 409 the note has moved on; if it is still
-            // at the refused base, the write failed for another reason.
+            // The library answers false both for a 409 and for a write whose
+            // chunks failed before its metadata PUT; neither stored anything.
+            // After a 409 the note has moved on; if it is still at the refused
+            // base, the write failed for the other reason, and retrying the same
+            // text would only fail again. (If another writer moved the note in
+            // between, this round reads as a 409 and the group is tried once more.)
             if (refusedBase === entry._rev) throw new WriteNotStoredError(path);
             if (expectedRevision !== undefined && entry._rev !== expectedRevision) throw new RevisionMismatchError(path, expectedRevision, entry._rev);
             let content = readText ? (entry.data as string[]).join("") : "";
@@ -586,7 +599,6 @@ export class Vault implements VaultBackend {
                 }
             });
             if (outcomes.every((o) => o.error !== undefined)) return outcomes.map((o) => ({ error: o.error }));
-            progress.base = entry._rev;
             const revision = await this.putAtRevision(path, id, content, entry.ctime, entry._rev);
             if (revision) {
                 if (debugLog && group.length > 1) console.log(`[vault] group write of ${group.length} edits on attempt ${attempt}`);

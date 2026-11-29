@@ -14,6 +14,7 @@ import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { MAX_GROUP, Vault } from "../src/vault.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError } from "../src/vault-backend.js";
+import { LiveSyncError } from "../lib/livesync-commonlib/src/common/LSError.ts";
 
 // tsup strips the "node:" prefix from imports, and node:test only exists under
 // that name, so load it at run time instead.
@@ -24,16 +25,27 @@ type Doc = { path: string; data: string[]; ctime: number; mtime: number; size: n
 /**
  * What happens just before a revision-checked put lands: another writer gets
  * in, the note is deleted, CouchDB fails without a 409 (answering false, or
- * throwing), or the put is stored and the answer is lost (it throws anyway).
+ * throwing), the put is stored and the answer is lost (it throws anyway), or
+ * the answer is a 504 and the put is stored a few ms later (a proxy that
+ * times out while CouchDB is still writing).
  */
-type BeforePut = "other" | "delete" | "fail" | "throw" | "storedThenThrow";
+type BeforePut = "other" | "delete" | "fail" | "throw" | "storedThenThrow" | "storedLater";
+
+/**
+ * How a body over CouchDB's max_http_request_size fails, both measured on
+ * CouchDB 3.5 with a 1 MB limit: "false" is the library's answer when a chunk
+ * flush inside its split loop fails (an append of 2.5 MB), "chunks" the
+ * LiveSyncError (status 500) of the last chunk flush (0.9 or 1.5 MB); "413" is
+ * the metadata PUT itself refused for size.
+ */
+type Oversized = "false" | "chunks" | "413";
 
 /**
  * Enough of DirectFileManipulator for the note methods. Ids are lowercased like
  * LiveSync's default (case-insensitive) vaults, and every call yields so
  * unlocked check-then-write sequences would interleave.
  */
-function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "false" as "false" | "throw" } = {}) {
+function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "false" as Oversized } = {}) {
     const docs = new Map<string, Doc>();
     const calls: string[] = [];
     /** Consumed one per revision-checked put, in order. */
@@ -68,17 +80,25 @@ function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "fa
                 calls.push(`put@rev ${doc.path}`);
                 const text = await doc.data.text();
                 await tick();
-                // Like a body over CouchDB's max_http_request_size: refused whatever the revision.
-                if (text.length > maxBytes) {
-                    if (oversized === "throw") throw Object.assign(new Error("request entity too large"), { status: 413 });
-                    return false;
-                }
                 const event = beforePut.shift();
                 const current = docs.get(doc._id);
                 if (event === "other" && current) docs.set(doc._id, { ...current, data: [current.data.join("") + "+other"], _rev: nextRev(current._rev) });
                 if (event === "delete") docs.delete(doc._id);
+                // Like a body over CouchDB's max_http_request_size: refused whatever the revision.
+                if (text.length > maxBytes) {
+                    if (oversized === "chunks") throw new LiveSyncError("Database write layer error!", { status: 500, cause: Object.assign(new Error("too_large"), { status: 413 }) });
+                    if (oversized === "413") throw Object.assign(new Error("Request entity too large"), { status: 413 });
+                    return false;
+                }
                 if (event === "fail") return false;
                 if (event === "throw") throw new Error("socket hang up");
+                if (event === "storedLater") {
+                    setTimeout(() => {
+                        const now = docs.get(doc._id);
+                        if (now && now._rev === baseRevision) docs.set(doc._id, { path: doc.path, data: [text], ctime: doc.ctime, mtime: doc.mtime, size: doc.size, _rev: nextRev(now._rev) });
+                    }, 3);
+                    throw Object.assign(new Error("Gateway Timeout"), { status: 504 });
+                }
                 const now = docs.get(doc._id);
                 if (!now || now._rev !== baseRevision) return false;
                 const rev = nextRev(now._rev);
@@ -548,8 +568,10 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         }
     });
 
-    for (const oversized of ["false", "throw"] as const) {
-        it(`a group write CouchDB won't store (${oversized === "false" ? "answers false" : "throws"}) is retried one member at a time: only the edit too big on its own fails`, async () => {
+    const once = (text: string | undefined, part: string) => (text ?? "").split(part).length - 1;
+
+    for (const oversized of ["false", "chunks", "413"] as const) {
+        it(`a group write CouchDB certainly didn't store (oversized: ${oversized}) is retried one member at a time: only the edit too big on its own fails`, async () => {
             const { vault, calls, seed, textOf } = stubVault({ maxBytes: 100, oversized });
             seed("a.md", "base");
             const release = holdLock(vault, "a.md");
@@ -561,12 +583,41 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
             assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled", "fulfilled"]);
             assert.equal(textOf("a.md"), "base+s1+s2+s3+s4+s5+s6+s7");
             const big = (results[3] as PromiseRejectedResult).reason;
-            assert.match(String(big?.message), oversized === "false" ? /CouchDB did not store the write to a\.md/ : /request entity too large/);
+            assert.match(String(big?.message), { false: /CouchDB did not store the write to a\.md/, chunks: /Database write layer error/, "413": /Request entity too large/ }[oversized]);
             // The last small edit's answer is the stored text and revision.
             assert.equal((results[7] as PromiseFulfilledResult<any>).value.content, textOf("a.md"));
             assert.equal(puts(calls), 1 + edits.length, calls.join(", "));
         });
+
+        it(`a busy note (another writer right after the refused group write, oversized: ${oversized}) still lands every small edit, once`, async () => {
+            const { vault, seed, beforePut, textOf } = stubVault({ maxBytes: 100, oversized });
+            seed("a.md", "base");
+            beforePut.push("other");
+            const release = holdLock(vault, "a.md");
+            const edits = ["+s1", "+s2", "+s3", "+" + "B".repeat(200), "+s4", "+s5", "+s6", "+s7"];
+            const pending = edits.map((e) => vault.updateNote("a.md", (c) => c + e, { maxAttempts: 10 }));
+            await tick();
+            await release();
+            const results = await Promise.allSettled(pending);
+            assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled", "fulfilled"]);
+            assert.equal(textOf("a.md"), "base+other+s1+s2+s3+s4+s5+s6+s7");
+        });
     }
+
+    it("a group put answered 504 that CouchDB stores a few ms later is not re-applied: every member is told, each edit is in the note once", async () => {
+        const { vault, seed, beforePut, textOf } = stubVault();
+        seed("a.md", "base");
+        beforePut.push("storedLater");
+        const release = holdLock(vault, "a.md");
+        const pending = [1, 2, 3].map((i) => vault.updateNote("a.md", (c) => c + `+e${i}`, { maxAttempts: 10 }));
+        await tick();
+        await release();
+        const results = await Promise.allSettled(pending);
+        await tick(20);
+        assert.deepEqual(results.map((r) => r.status), ["rejected", "rejected", "rejected"]);
+        for (const r of results) assert.match(String((r as PromiseRejectedResult).reason?.message), /Gateway Timeout/);
+        for (const i of [1, 2, 3]) assert.equal(once(textOf("a.md"), `+e${i}`), 1, textOf("a.md"));
+    });
 
     it("a group put that threw after it was stored is not re-applied: the group is told, nothing is written twice", async () => {
         const { vault, calls, seed, beforePut, textOf } = stubVault();
@@ -582,8 +633,8 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         assert.equal(puts(calls), 1, calls.join(", "));
     });
 
-    it("a put that threw before anything was stored falls back too", async () => {
-        const { vault, seed, beforePut, textOf } = stubVault();
+    it("a dropped connection is answered as an error even when nothing was stored: the error can't tell, so nothing is written again", async () => {
+        const { vault, calls, seed, beforePut, textOf } = stubVault();
         seed("a.md", "base");
         beforePut.push("throw");
         const release = holdLock(vault, "a.md");
@@ -591,7 +642,23 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         await tick();
         await release();
         const results = await Promise.allSettled(pending);
-        assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled", "fulfilled"]);
-        assert.equal(textOf("a.md"), "base+e1+e2+e3");
+        assert.deepEqual(results.map((r) => r.status), ["rejected", "rejected", "rejected"]);
+        assert.equal(textOf("a.md"), "base");
+        assert.equal(puts(calls), 1, calls.join(", "));
+    });
+
+    it("two spellings of one note on a case-insensitive vault: each edit is written under its own spelling, once", async () => {
+        const { vault, calls, seed, textOf } = stubVault();
+        seed("notes/a.md", "base");
+        const release = holdLock(vault, "notes/a.md");
+        const spellings = ["notes/a.md", "Notes/A.md", "notes/a.md", "Notes/A.md"];
+        const pending = spellings.map((p, i) => vault.updateNote(p, (c) => c + `+e${i}`, { maxAttempts: 10 }));
+        await tick();
+        await release();
+        await Promise.all(pending);
+        const putPaths = calls.filter((c) => c.startsWith("put@rev")).map((c) => c.slice("put@rev ".length));
+        assert.deepEqual(new Set(putPaths), new Set(["notes/a.md", "Notes/A.md"]), calls.join(", "));
+        assert.equal(putPaths.length, 2, "one group per spelling");
+        for (const i of [0, 1, 2, 3]) assert.equal(once(textOf("notes/a.md"), `+e${i}`), 1, textOf("notes/a.md"));
     });
 });
