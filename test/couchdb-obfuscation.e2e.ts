@@ -25,6 +25,8 @@ import { computeKeyedId } from "../lib/livesync-commonlib/src/common/idDerivatio
 import { readContent, createTextBlob } from "../lib/livesync-commonlib/src/common/utils.ts";
 import { DirectFileManipulator } from "../lib/livesync-commonlib/src/API/DirectFileManipulator.ts";
 import { randomBytes } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 
 const base = {
     couchdbUrl: process.env.TEST_COUCHDB_URL ?? "http://localhost:5985",
@@ -53,7 +55,7 @@ async function rawAllDocIds(db: string): Promise<string[]> {
 }
 
 // Reset databases so the harness is idempotent across runs.
-for (const db of ["obfvault", "plainvault", "keyedvault", "casevault", "watchervault", "attachvault", "movevault", "nfcvault", "freshnfc", "freshlegacy", "internalvault", "notemodevault", "revisionvault"]) {
+for (const db of ["obfvault", "plainvault", "keyedvault", "casevault", "watchervault", "attachvault", "movevault", "nfcvault", "freshnfc", "freshlegacy", "internalvault", "notemodevault", "revisionvault", "groupvault"]) {
     await fetch(`${base.couchdbUrl}/${db}`, { method: "DELETE", headers: auth });
     const res = await fetch(`${base.couchdbUrl}/${db}`, { method: "PUT", headers: auth });
     if (!res.ok) throw new Error(`could not create ${db}: ${res.status}`);
@@ -622,6 +624,125 @@ step("Revisions on an encrypted, obfuscated vault: read with revision, condition
     await a.close();
     await b.close();
     console.log("revision read, refused stale update, retried update and checked overwrite OK on an E2EE vault");
+}
+
+// --- Group writes whose PUT fails for a reason other than a 409 ---
+/**
+ * A proxy in front of CouchDB for the group-write steps. `late` answers the
+ * next metadata PUT of `noteId` at once (a JSON or HTML 504, or a dropped
+ * connection) and forwards it `delayMs` later, like a gateway that times out
+ * while CouchDB is still writing. `maxBulk` refuses a chunk _bulk_docs larger
+ * than that many bytes with CouchDB's own 413, like max_http_request_size;
+ * `beforeRefuse` runs once just before the next such refusal.
+ */
+async function startGroupProxy(target: string) {
+    const state: {
+        noteId?: string;
+        late?: { answer: "json" | "html" | "drop"; delayMs: number; forwarded?: Promise<number> };
+        maxBulk?: number;
+        beforeRefuse?: () => Promise<void>;
+    } = {};
+    const forward = async (req: IncomingMessage, body: Buffer) => {
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string" && !["host", "connection", "content-length"].includes(k)) headers[k] = v;
+        return await fetch(target + req.url, { method: req.method, headers, body: ["GET", "HEAD"].includes(req.method!) ? undefined : body });
+    };
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const parts: Buffer[] = [];
+        req.on("data", (c: Buffer) => parts.push(c));
+        req.on("end", async () => {
+            const body = Buffer.concat(parts);
+            const path = decodeURIComponent((req.url ?? "").split("?")[0]);
+            const late = state.late;
+            if (late && req.method === "PUT" && state.noteId && path === `/groupvault/${state.noteId}`) {
+                state.late = undefined;
+                late.forwarded = new Promise((r) => setTimeout(() => void forward(req, body).then((resp) => r(resp.status)), late.delayMs));
+                if (late.answer === "drop") return void req.socket.destroy();
+                res.writeHead(504, { "Content-Type": late.answer === "json" ? "application/json" : "text/html" });
+                return void res.end(late.answer === "json" ? '{"error":"gateway_timeout","reason":"upstream timed out"}' : "<html><body><h1>504 Gateway Time-out</h1></body></html>");
+            }
+            if (state.maxBulk !== undefined && req.method === "POST" && path === "/groupvault/_bulk_docs" && body.length > state.maxBulk) {
+                const hook = state.beforeRefuse;
+                state.beforeRefuse = undefined;
+                if (hook) await hook();
+                res.writeHead(413, { "Content-Type": "application/json" });
+                return void res.end('{"error":"too_large","reason":"the request entity is too large"}');
+            }
+            try {
+                const resp = await forward(req, body);
+                const out: Record<string, string> = {};
+                resp.headers.forEach((v, k) => { if (!["content-length", "content-encoding", "transfer-encoding", "connection"].includes(k)) out[k] = v; });
+                res.writeHead(resp.status, out);
+                res.end(Buffer.from(await resp.arrayBuffer()));
+            } catch {
+                req.socket.destroy();
+            }
+        });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, state, close: () => new Promise<void>((r) => server.close(() => r())) };
+}
+
+/** Issue `edits` on `path` while the note's lock is held, so they form one group, then release it. */
+async function groupOf(v: Vault, path: string, edits: string[]) {
+    const id = await (v as any).manipulator.path2id(path);
+    let release!: () => void;
+    const held = (v as any).docLock.run([id], () => new Promise<void>((r) => (release = r)));
+    const pending = edits.map((e) => v.updateNote(path, (c) => c + e, { maxAttempts: 10 }));
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await held;
+    return await Promise.allSettled(pending);
+}
+
+const countOf = (text: string, part: string) => text.split(part).length - 1;
+const bigLine = (bytes: number) => randomBytes(Math.ceil(bytes / 2)).toString("hex").slice(0, bytes);
+
+step("Group writes: a PUT answered 504 but stored later is not re-applied; a size refusal still lands every small edit");
+{
+    const proxy = await startGroupProxy(base.couchdbUrl);
+    const cfg = { ...base, database: "groupvault", passphrase, obfuscatePaths: true };
+    const v = new Vault({ ...cfg, couchdbUrl: proxy.url });
+    await v.init();
+    const direct = new Vault(cfg);
+    await direct.init();
+    const small = Array.from({ length: 7 }, (_, i) => `\nsmall-${i}`);
+
+    for (const answer of ["json", "html", "drop"] as const) {
+        const path = `Group/late-${answer}.md`;
+        assert.equal(await v.writeNote(path, "base"), true);
+        proxy.state.noteId = await (v as any).manipulator.path2id(path);
+        const late = { answer, delayMs: 10 } as NonNullable<typeof proxy.state.late>;
+        proxy.state.late = late;
+        const results = await groupOf(v, path, small);
+        assert.equal(await late.forwarded, 201, "the late PUT was stored");
+        const text = (await direct.readNote(path))!;
+        const counts = small.map((e) => countOf(text, e));
+        assert.deepEqual(counts, small.map(() => 1), `every edit once after a late-landing 504 (${answer}): ${JSON.stringify(counts)}`);
+        assert.deepEqual(results.map((r) => r.status), small.map(() => "rejected"), `every member is told the write failed (${answer})`);
+        console.log(`504 (${answer}) stored ${late.delayMs} ms later: ${small.length} members told, each edit in the note once`);
+    }
+
+    proxy.state.maxBulk = 1024 * 1024;
+    // 1.5 MB fails in the library's last chunk flush (it throws), 2.5 MB in an
+    // earlier one (it answers false); both measured against CouchDB's own limit.
+    for (const [bytes, busy] of [[1.5, false], [2.5, false], [1.5, true], [2.5, true]] as const) {
+        const path = `Group/oversized-${bytes}-${busy ? "busy" : "quiet"}.md`;
+        assert.equal(await v.writeNote(path, "base"), true);
+        // Busy: another instance writes the note just before the group's write is refused.
+        if (busy) proxy.state.beforeRefuse = async () => void (await direct.updateNote(path, (c) => c + "\nother", { maxAttempts: 10 }));
+        const edits = [...small.slice(0, 3), "\n" + bigLine(bytes * 1024 * 1024), ...small.slice(3)];
+        const results = await groupOf(v, path, edits);
+        assert.deepEqual(results.map((r) => r.status), edits.map((_, i) => (i === 3 ? "rejected" : "fulfilled")), `only the big edit fails (${bytes} MB, ${busy ? "busy" : "quiet"})`);
+        const text = (await direct.readNote(path))!;
+        assert.deepEqual(small.map((e) => countOf(text, e)), small.map(() => 1), `every small edit once (${bytes} MB, ${busy ? "busy" : "quiet"})`);
+        if (busy) assert.equal(countOf(text, "\nother"), 1, "the other writer's edit is kept");
+        console.log(`group with one ${bytes} MB edit over a 1 MB limit${busy ? ", another writer in between" : ""}: 7/7 small edits landed once`);
+    }
+    proxy.state.maxBulk = undefined;
+    await v.close();
+    await direct.close();
+    await proxy.close();
 }
 
 console.log("\nAll obfuscation-detection scenarios passed.");
