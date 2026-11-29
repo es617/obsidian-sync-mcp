@@ -73,7 +73,7 @@ export interface AuthHandle {
     cleanup: () => void;
 }
 
-export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, persistPath?: string): AuthHandle {
+export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, persistPath?: string, mcpEndpoint = "/mcp"): AuthHandle {
     const pendingAuths = new Map<string, PendingAuth>();
     const csrfTokens = new Map<string, string>(); // code -> csrf token
     const tokens = new Map<string, TokenRecord>();
@@ -125,9 +125,23 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
 
     // --- Discovery endpoints ---
 
+    // RFC 9728 §3.1: the metadata for a resource with a path lives at the
+    // well-known URI with that path appended, and its `resource` must be the
+    // resource's own URL. The MCP endpoint is BASE_URL/mcp, and the 401's
+    // WWW-Authenticate points here. The root document is kept as it was,
+    // naming the origin, for clients that only probe /.well-known; MCP's SDK
+    // accepts either because the origin is a prefix of the endpoint (#75).
     app.get("/.well-known/oauth-protected-resource", (c) => {
         return c.json({
             resource: baseUrl,
+            authorization_servers: [baseUrl],
+            scopes_supported: ["mcp"],
+        });
+    });
+
+    app.get(`/.well-known/oauth-protected-resource${mcpEndpoint}`, (c) => {
+        return c.json({
+            resource: `${baseUrl}${mcpEndpoint}`,
             authorization_servers: [baseUrl],
             scopes_supported: ["mcp"],
         });
