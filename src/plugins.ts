@@ -63,8 +63,12 @@ export interface PluginVault {
 
 export interface PluginTool {
     name: string;
-    description: string;
+    description?: string;
+    /** Must list as a JSON Schema with `type: "object"`: `ctx.z.object({...})`. */
     parameters: z.ZodType;
+    /** Same rule as `parameters`, when given. */
+    outputSchema?: z.ZodType;
+    annotations?: { title?: string; readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
     execute: (args: any, ctx: any) => Promise<unknown>;
 }
 
@@ -115,6 +119,67 @@ function kindOf(value: unknown): string {
 
 interface ToolServer {
     addTool(tool: any): void;
+}
+
+/**
+ * What an MCP client accepts in a tools/list entry, for the fields fastmcp
+ * puts there from a tool (description, annotations, inputSchema,
+ * outputSchema, _meta): copied from ToolSchema in @modelcontextprotocol/sdk,
+ * which clients parse the whole list with, so one bad tool fails the list for
+ * every tool. A tool is checked against it in addTool, before it is
+ * registered.
+ */
+const isObject = (v: unknown) => v !== null && (typeof v === "object" || typeof v === "function");
+const LISTED_SCHEMA = z.looseObject({
+    type: z.literal("object"),
+    properties: z.record(z.string(), z.custom<object>(isObject, "expected an object")).optional(),
+    required: z.array(z.string()).optional(),
+});
+const LISTED_FIELDS = z.object({
+    description: z.string().optional(),
+    annotations: z.looseObject({
+        title: z.string().optional(),
+        readOnlyHint: z.boolean().optional(),
+        destructiveHint: z.boolean().optional(),
+        idempotentHint: z.boolean().optional(),
+        openWorldHint: z.boolean().optional(),
+    }).optional(),
+    _meta: z.record(z.string(), z.unknown()).optional(),
+});
+
+/** The first problem zod found, as `field: message`. */
+function firstIssue(error: z.ZodError, prefix: string): string {
+    const issue = error.issues[0];
+    const path = [prefix, ...issue.path.map(String)].filter(Boolean).join(".");
+    return `${path}: ${issue.message}`;
+}
+
+/**
+ * The JSON Schema tools/list will show for `schema`, computed now so a schema
+ * that can't be listed stops startup instead of failing tools/list. fastmcp
+ * converts with xsschema's toJsonSchema, which for a Standard JSON Schema
+ * (every ctx.z schema) is exactly this call; other schemas would need a
+ * converter package the server doesn't ship, so they are refused. Throws a
+ * message for the plugin author.
+ */
+function listedJsonSchema(schema: unknown, label: string): void {
+    const std = (schema as { "~standard"?: { validate?: unknown; jsonSchema?: { input?: unknown } } } | null | undefined)?.["~standard"];
+    if (typeof std?.validate !== "function") throw new Error(`${label} must be a schema such as ctx.z.object({...}).`);
+    const input = std.jsonSchema?.input;
+    if (typeof input !== "function") throw new Error(`${label} must be built with ctx.z: this schema can't be converted to JSON Schema.`);
+    let json: unknown;
+    try {
+        json = input.call(std.jsonSchema, { target: "draft-07" });
+    } catch (err) {
+        throw new Error(`${label} can't be listed as JSON Schema (${describeThrown(err)}); use types JSON can carry, such as a string instead of ctx.z.date() or ctx.z.bigint().`);
+    }
+    const listed = LISTED_SCHEMA.safeParse(json);
+    if (!listed.success) {
+        const type = isObject(json) ? (json as { type?: unknown }).type : undefined;
+        const shape = type !== undefined ? `type ${JSON.stringify(type)}` : isObject(json) && "anyOf" in json ? "anyOf (a union)" : "no type";
+        const why = type === "object" ? firstIssue(listed.error, "") : `it lists as ${shape}`;
+        throw new Error(`${label} must be ctx.z.object({...}) at the top, which MCP clients require (${why}).`);
+    }
 }
 
 /** Record every tool name registered from now on, so plugins can't shadow one. */
@@ -394,6 +459,13 @@ export async function loadPlugin(path: string, vault: PluginVault, options: Load
             if (typeof execute !== "function" || typeof std?.validate !== "function") {
                 throw new Error(`${where}: tool ${name} needs parameters (a schema such as ctx.z.object({...})) and execute.`);
             }
+            // ...and a schema it can't list as an object (ctx.z.string(), a
+            // union, ctx.z.date()) or any other field a client refuses breaks
+            // it just the same, so check what tools/list will show now.
+            listedJsonSchema(parameters, `${where}: tool ${name}'s parameters`);
+            if (t.outputSchema !== undefined) listedJsonSchema(t.outputSchema, `${where}: tool ${name}'s outputSchema`);
+            const fields = LISTED_FIELDS.safeParse({ description: t.description, annotations: t.annotations, _meta: (t as { _meta?: unknown })._meta });
+            if (!fields.success) throw new Error(`${where}: tool ${name} can't be listed by MCP clients (${firstIssue(fields.error, "")}).`);
             options.server.addTool({
                 ...t,
                 name,

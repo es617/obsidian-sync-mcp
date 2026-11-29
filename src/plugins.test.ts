@@ -497,6 +497,44 @@ export default (ctx) => ctx.addTool(new T(ctx.z));`;
         assert.ok(tools.some((t) => t.name === "p_tool"), "a z.object schema loads");
     });
 
+    it("refuses a schema or field tools/list can't show, which would load and then fail tools/list in every client", async () => {
+        const withTool = (fields: string) => `export default (ctx) => ctx.addTool({ name: "p_tool", description: "", parameters: ctx.z.object({}), ${fields}, execute: async () => "" });`;
+        const objectAtTop = (label: string, lists: string) =>
+            new RegExp(`plugin p\\.mjs: tool p_tool's ${label} must be ctx\\.z\\.object\\(\\{\\.\\.\\.\\}\\) at the top, which MCP clients require \\(it lists as ${lists}\\)\\.`);
+        const unlistable = (label: string, what: string) => new RegExp(`plugin p\\.mjs: tool p_tool's ${label} can't be listed as JSON Schema \\(${what} cannot be represented in JSON Schema\\); use types JSON can carry`);
+        const cases: Array<[string, RegExp]> = [
+            ["parameters: ctx.z.string()", objectAtTop("parameters", 'type "string"')],
+            ["parameters: ctx.z.array(ctx.z.string())", objectAtTop("parameters", 'type "array"')],
+            ["parameters: ctx.z.union([ctx.z.object({ a: ctx.z.string() }), ctx.z.object({ b: ctx.z.number() })])", objectAtTop("parameters", "anyOf \\(a union\\)")],
+            ["parameters: ctx.z.any()", objectAtTop("parameters", "no type")],
+            ["parameters: ctx.z.object({ when: ctx.z.date() })", unlistable("parameters", "Date")],
+            ["parameters: ctx.z.object({ n: ctx.z.bigint() })", unlistable("parameters", "BigInt")],
+            ["outputSchema: { ok: ctx.z.boolean() }", /plugin p\.mjs: tool p_tool's outputSchema must be a schema such as ctx\.z\.object\(\{\.\.\.\}\)\./],
+            ["outputSchema: ctx.z.string()", objectAtTop("outputSchema", 'type "string"')],
+            ["outputSchema: ctx.z.object({ at: ctx.z.date() })", unlistable("outputSchema", "Date")],
+            ["outputSchema: null", /tool p_tool's outputSchema must be a schema such as ctx\.z\.object/],
+            ["parameters: { '~standard': { validate: () => ({ value: {} }), vendor: 'x', version: 1 } }", /tool p_tool's parameters must be built with ctx\.z: this schema can't be converted to JSON Schema\./],
+            ["description: 5", /plugin p\.mjs: tool p_tool can't be listed by MCP clients \(description: Invalid input: expected string, received number\)\./],
+            ["annotations: 'x'", /tool p_tool can't be listed by MCP clients \(annotations: Invalid input: expected object, received string\)/],
+            ["annotations: { readOnlyHint: 'yes' }", /tool p_tool can't be listed by MCP clients \(annotations\.readOnlyHint: Invalid input: expected boolean, received string\)/],
+            ["_meta: 'x'", /tool p_tool can't be listed by MCP clients \(_meta: Invalid input: expected record, received string\)/],
+        ];
+        for (const [fields, message] of cases) {
+            const { loaded, tools } = await load({ "p.mjs": withTool(fields) });
+            await assert.rejects(loaded, message, fields);
+            assert.ok(!tools.some((t) => t.name === "p_tool"), `${fields}: nothing registered`);
+        }
+        // What does list: an object schema at the top, with an object outputSchema, annotations and _meta.
+        const good = `export default (ctx) => ctx.addTool({ name: "p_tool", description: "d", annotations: { title: "T", readOnlyHint: true }, _meta: { k: 1 },
+            parameters: ctx.z.object({ path: ctx.z.string(), when: ctx.z.string().optional() }), outputSchema: ctx.z.object({ ok: ctx.z.boolean() }), execute: async () => "" });`;
+        const { loaded, tools } = await load({ "p.mjs": good });
+        await loaded;
+        const tool = tools.find((t) => t.name === "p_tool");
+        assert.ok(tool, "an object schema with an object outputSchema loads");
+        assert.equal(typeof tool.outputSchema["~standard"].validate, "function", "outputSchema reaches fastmcp unchanged");
+        assert.deepEqual(tool.annotations, { title: "T", readOnlyHint: true });
+    });
+
     it("a setup or a module that never finishes stops startup at the deadline instead of hanging it", async () => {
         const hung = `export default (ctx) => { globalThis.hungAddTool = () => ctx.addTool({ name: "hung_tool", description: "", parameters: ctx.z.object({}), execute: async () => "" }); return new Promise(() => {}); };`;
         let started = Date.now();

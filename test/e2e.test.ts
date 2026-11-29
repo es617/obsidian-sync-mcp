@@ -1122,6 +1122,52 @@ describe("plugins at startup", () => {
         }
     });
 
+    it("refuses to start when a plugin tool's schema can't be listed (before, it loaded and tools/list failed)", async () => {
+        const env = { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGIN_DIR: pluginDir };
+        const cases: Array<[string, string, RegExp]> = [
+            ["dated", "parameters: ctx.z.object({ when: ctx.z.date() })", /plugin dated\.mjs: tool dated_tool's parameters can't be listed as JSON Schema \(Date cannot be represented in JSON Schema\)/],
+            ["texty", "parameters: ctx.z.string()", /plugin texty\.mjs: tool texty_tool's parameters must be ctx\.z\.object\(\{\.\.\.\}\) at the top, which MCP clients require \(it lists as type "string"\)/],
+            ["outish", "parameters: ctx.z.object({}), outputSchema: { ok: ctx.z.boolean() }", /plugin outish\.mjs: tool outish_tool's outputSchema must be a schema such as ctx\.z\.object/],
+        ];
+        for (const [name, fields, message] of cases) {
+            await writeFile(join(pluginDir, `${name}.mjs`), `export default (ctx) => ctx.addTool({ name: "${name}_tool", description: "", ${fields}, execute: async () => "" });`);
+            try {
+                const { code, output } = await startupFailure({ ...env, PLUGINS: name });
+                assert.equal(code, 1, output);
+                assert.match(output, message);
+            } finally {
+                await rm(join(pluginDir, `${name}.mjs`), { force: true });
+            }
+        }
+    });
+
+    it("a plugin tool with an object schema and an object outputSchema is listed by both MCP clients", async () => {
+        await writeFile(join(pluginDir, "shaped.mjs"), `export default (ctx) => ctx.addTool({ name: "shaped_tool", description: "d", annotations: { readOnlyHint: true },
+    parameters: ctx.z.object({ path: ctx.z.string() }), outputSchema: ctx.z.object({ ok: ctx.z.boolean() }), execute: async () => "" });`);
+        try {
+            await startServer({ VAULT_PATH: ownVault, VAULT_NAME: "PluginVault", DATA_DIR: dataDir, PLUGINS: "shaped", PLUGIN_DIR: pluginDir });
+            const url = new URL(BASE);
+            const requestInit = { headers: { Authorization: `Bearer ${AUTH}` } };
+            const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+            const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+            const v2: any = await import("@modelcontextprotocol/client");
+            const clients: Array<[string, any, any]> = [
+                ["sdk 1.x", new Client({ name: "e2e-shaped-1", version: "1.0" }), new StreamableHTTPClientTransport(url, { requestInit })],
+                ["client 2.x", new v2.Client({ name: "e2e-shaped-2", version: "1.0" }), new v2.StreamableHTTPClientTransport(url, { requestInit })],
+            ];
+            for (const [label, client, transport] of clients) {
+                await client.connect(transport);
+                const tool = (await client.listTools()).tools.find((t: any) => t.name === "shaped_tool");
+                await client.close();
+                assert.equal(tool?.inputSchema.type, "object", label);
+                assert.equal(tool?.outputSchema?.type, "object", label);
+            }
+        } finally {
+            await stopServer();
+            await rm(join(pluginDir, "shaped.mjs"), { force: true });
+        }
+    });
+
     it("refuses to start when the plugin directory is inside VAULT_PATH", async () => {
         const inVault = join(ownVault, "plugins");
         await mkdir(inVault, { recursive: true });
