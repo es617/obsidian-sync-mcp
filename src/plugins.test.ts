@@ -517,6 +517,11 @@ export default (ctx) => ctx.addTool(new T(ctx.z));`;
             ["annotations: 'x'", /tool p_tool can't be listed by MCP clients \(annotations: Invalid input: expected object, received string\)/],
             ["annotations: { readOnlyHint: 'yes' }", /tool p_tool can't be listed by MCP clients \(annotations\.readOnlyHint: Invalid input: expected boolean, received string\)/],
             ["_meta: 'x'", /tool p_tool can't be listed by MCP clients \(_meta: Invalid input: expected record, received string\)/],
+            ["_meta: { n: 1n }", /tool p_tool can't be listed by MCP clients \(Do not know how to serialize a BigInt\)/],
+            // Read when every session starts: a bad one fails every client's connect, so plugin tools can't set it.
+            ["canAccess: 5", /tool p_tool has fields a plugin tool can't set: canAccess \(it takes name, description, parameters, outputSchema, annotations, _meta, timeoutMs, execute\)\./],
+            ["title: 'T'", /tool p_tool has fields a plugin tool can't set: title /],
+            ["timeoutMs: 'soon'", /tool p_tool's timeoutMs must be a positive number of milliseconds, got a string\./],
         ];
         for (const [fields, message] of cases) {
             const { loaded, tools } = await load({ "p.mjs": withTool(fields) });
@@ -524,7 +529,7 @@ export default (ctx) => ctx.addTool(new T(ctx.z));`;
             assert.ok(!tools.some((t) => t.name === "p_tool"), `${fields}: nothing registered`);
         }
         // What does list: an object schema at the top, with an object outputSchema, annotations and _meta.
-        const good = `export default (ctx) => ctx.addTool({ name: "p_tool", description: "d", annotations: { title: "T", readOnlyHint: true }, _meta: { k: 1 },
+        const good = `export default (ctx) => ctx.addTool({ name: "p_tool", description: "d", annotations: { title: "T", readOnlyHint: true }, _meta: { k: 1 }, timeoutMs: 5000,
             parameters: ctx.z.object({ path: ctx.z.string(), when: ctx.z.string().optional() }), outputSchema: ctx.z.object({ ok: ctx.z.boolean() }), execute: async () => "" });`;
         const { loaded, tools } = await load({ "p.mjs": good });
         await loaded;
@@ -532,6 +537,8 @@ export default (ctx) => ctx.addTool(new T(ctx.z));`;
         assert.ok(tool, "an object schema with an object outputSchema loads");
         assert.equal(typeof tool.outputSchema["~standard"].validate, "function", "outputSchema reaches fastmcp unchanged");
         assert.deepEqual(tool.annotations, { title: "T", readOnlyHint: true });
+        assert.deepEqual(Object.keys(tool).sort(), ["_meta", "annotations", "description", "execute", "name", "outputSchema", "parameters", "timeoutMs"]);
+        assert.equal(tool.timeoutMs, 5000);
     });
 
     it("a setup or a module that never finishes stops startup at the deadline instead of hanging it", async () => {

@@ -124,6 +124,7 @@ interface ToolServer {
     addTool(tool: any): void;
 }
 
+const isObject = (v: unknown) => v !== null && (typeof v === "object" || typeof v === "function");
 /**
  * What an MCP client accepts in a tools/list entry, for the fields fastmcp
  * puts there from a tool (description, annotations, inputSchema,
@@ -132,7 +133,6 @@ interface ToolServer {
  * every tool. A tool is checked against it in addTool, before it is
  * registered.
  */
-const isObject = (v: unknown) => v !== null && (typeof v === "object" || typeof v === "function");
 const LISTED_SCHEMA = z.looseObject({
     type: z.literal("object"),
     properties: z.record(z.string(), z.custom<object>(isObject, "expected an object")).optional(),
@@ -161,11 +161,12 @@ function firstIssue(error: z.ZodError, prefix: string): string {
  * The JSON Schema tools/list will show for `schema`, computed now so a schema
  * that can't be listed stops startup instead of failing tools/list. fastmcp
  * converts with xsschema's toJsonSchema, which for a Standard JSON Schema
- * (every ctx.z schema) is exactly this call; other schemas would need a
- * converter package the server doesn't ship, so they are refused. Throws a
- * message for the plugin author.
+ * (every ctx.z schema) is exactly this call. Other schemas (a plugin's own
+ * zod 3, say) take xsschema's asynchronous per-library path, which addTool,
+ * being synchronous, can't run, so they are refused. Throws a message for
+ * the plugin author.
  */
-function listedJsonSchema(schema: unknown, label: string): void {
+function listedJsonSchema(schema: unknown, label: string): Record<string, unknown> {
     const std = (schema as { "~standard"?: { validate?: unknown; jsonSchema?: { input?: unknown } } } | null | undefined)?.["~standard"];
     if (typeof std?.validate !== "function") throw new Error(`${label} must be a schema such as ctx.z.object({...}).`);
     const input = std.jsonSchema?.input;
@@ -183,7 +184,15 @@ function listedJsonSchema(schema: unknown, label: string): void {
         const why = type === "object" ? firstIssue(listed.error, "") : `it lists as ${shape}`;
         throw new Error(`${label} must be ctx.z.object({...}) at the top, which MCP clients require (${why}).`);
     }
+    return listed.data;
 }
+
+/**
+ * The fields a plugin tool may have: what fastmcp lists or uses to run a
+ * tool. Others are refused rather than passed on (canAccess, for one, runs
+ * when every session starts, so a bad one fails every client's connect).
+ */
+const TOOL_FIELDS = ["name", "description", "parameters", "outputSchema", "annotations", "_meta", "timeoutMs", "execute"] as const;
 
 /** Record every tool name registered from now on, so plugins can't shadow one. */
 export function trackToolNames(server: ToolServer): Set<string> {
@@ -472,12 +481,26 @@ export async function loadPlugin(path: string, vault: PluginVault, options: Load
             // ...and a schema it can't list as an object (ctx.z.string(), a
             // union, ctx.z.date()) or any other field a client refuses breaks
             // it just the same, so check what tools/list will show now.
-            listedJsonSchema(parameters, `${where}: tool ${name}'s parameters`);
-            if (t.outputSchema !== undefined) listedJsonSchema(t.outputSchema, `${where}: tool ${name}'s outputSchema`);
-            const fields = LISTED_FIELDS.safeParse({ description: t.description, annotations: t.annotations, _meta: (t as { _meta?: unknown })._meta });
+            const extra = Object.keys(t).filter((k) => !(TOOL_FIELDS as readonly string[]).includes(k));
+            if (extra.length > 0) throw new Error(`${where}: tool ${name} has fields a plugin tool can't set: ${extra.join(", ")} (it takes ${TOOL_FIELDS.join(", ")}).`);
+            const { description, outputSchema, annotations, _meta, timeoutMs: toolTimeoutMs } = t as PluginTool & { _meta?: unknown; timeoutMs?: unknown };
+            if (toolTimeoutMs !== undefined && !(typeof toolTimeoutMs === "number" && Number.isFinite(toolTimeoutMs) && toolTimeoutMs > 0)) {
+                throw new Error(`${where}: tool ${name}'s timeoutMs must be a positive number of milliseconds, got ${kindOf(toolTimeoutMs)}.`);
+            }
+            const inputSchema = listedJsonSchema(parameters, `${where}: tool ${name}'s parameters`);
+            const outputJson = outputSchema !== undefined ? listedJsonSchema(outputSchema, `${where}: tool ${name}'s outputSchema`) : undefined;
+            const fields = LISTED_FIELDS.safeParse({ description, annotations, _meta });
             if (!fields.success) throw new Error(`${where}: tool ${name} can't be listed by MCP clients (${firstIssue(fields.error, "")}).`);
+            try {
+                // The entry tools/list will send, which must survive JSON (a 1n in _meta wouldn't).
+                JSON.stringify({ name, description, annotations, inputSchema, outputSchema: outputJson, _meta });
+            } catch (err) {
+                throw new Error(`${where}: tool ${name} can't be listed by MCP clients (${describeThrown(err)}).`);
+            }
+            const listed: Record<string, unknown> = { description, outputSchema, annotations, _meta, timeoutMs: toolTimeoutMs };
+            for (const key of Object.keys(listed)) if (listed[key] === undefined) delete listed[key];
             options.server.addTool({
-                ...t,
+                ...listed,
                 name,
                 parameters,
                 // A refused write is an answer for the agent, not a server error.
