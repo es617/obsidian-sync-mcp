@@ -297,6 +297,13 @@ describe("listNotes", () => {
         await writeFile(txtPath, "not a note");
     });
 
+    it("skips a file whose name contains a backslash", { skip: process.platform === "win32" }, async () => {
+        await writeFile(join(tmpDir, "list", "we\\ird.md"), "x");
+        const notes = await vault.listNotes("list");
+        assert.equal(notes.some((n) => n.includes("\\")), false);
+        await unlink(join(tmpDir, "list", "we\\ird.md"));
+    });
+
     it("lists all .md files recursively", async () => {
         const notes = await vault.listNotes("list/");
         assert.ok(notes.includes("list/a.md"));

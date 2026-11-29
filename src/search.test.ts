@@ -178,6 +178,25 @@ describe("SearchIndex", () => {
 });
 
 describe("SearchIndex persistence", () => {
+    it("drops entries saved under a path the path check now refuses (backslash keys)", async () => {
+        // Older versions on Windows indexed local notes as 'sub\\old.md'; the
+        // listings and the startup prune no longer see such keys, so loading
+        // them would leave ghosts next to the 'sub/old.md' re-index.
+        const path = join(tmpDir, "index-backslash.json");
+        await writeFile(path, JSON.stringify({
+            mtimes: { "sub\\old.md": 1, "sub/ok.md": 2 },
+            tags: { "sub\\old.md": ["ghost"], "sub/ok.md": ["real"] },
+            links: { "sub\\old.md": ["target"], "sub/ok.md": ["target"] },
+            attachments: { "img\\x.png": [1, 1], "img/y.png": [1, 1] },
+        }));
+        const idx = new SearchIndex(path);
+        await idx.loadFromDisk();
+        assert.deepEqual(idx.listWithMtime().map((n) => n.path), ["sub/ok.md"]);
+        assert.deepEqual(idx.listAllTags().map((t) => t.tag), ["real"]);
+        assert.deepEqual(idx.getBacklinks("target.md"), ["sub/ok.md"]);
+        assert.deepEqual(idx.listAttachments().map((a) => a.path), ["img/y.png"]);
+    });
+
     it("saves and loads mtimes and tags from disk", async () => {
         const path = join(tmpDir, "index.json");
 

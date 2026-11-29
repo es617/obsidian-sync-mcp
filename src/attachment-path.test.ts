@@ -22,7 +22,7 @@ describe("validateAttachmentPath", () => {
     });
 
     it("applies the same shape rules as notes", () => {
-        for (const p of ["", "/abs.png", "../up.png", "a/../b.png", "a:b.png", "ix:x.png", ".obsidian/x.png", "a/.hidden/x.png", ".png", "a//b.png", "nul\0.png"]) {
+        for (const p of ["", "/abs.png", "../up.png", "a/../b.png", "a:b.png", "ix:x.png", ".obsidian/x.png", "a/.hidden/x.png", ".png", "a//b.png", "nul\0.png", "a\\b.png"]) {
             assert.equal(isValidAttachmentPath(p), false, JSON.stringify(p));
         }
     });

@@ -1,6 +1,6 @@
 import { test, describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "fs/promises";
+import { mkdtemp, rm, readdir } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { LocalVault } from "./vault-local.js";
@@ -90,6 +90,39 @@ describe("WRITE_FOLDERS permissions on note tools", () => {
         };
         return { vault, call, tools };
     }
+
+    it("a backslash path can't land outside its folder or fake a create-only overwrite", async () => {
+        const { vault, call } = await setup("MCP,Raw:create");
+        await vault.writeNote("MCP/a.md", "a");
+        await vault.writeNote("Raw/r1.md", "v1");
+        const bad: Array<[string, any]> = [
+            ["write_note", { path: "MCP\\x.md", content: "x" }],
+            ["write_note", { path: "Raw\\r1.md", content: "v2" }],
+            ["edit_note", { path: "MCP\\a.md", content: "more" }],
+            ["move_note", { from: "MCP/a.md", to: "MCP\\b.md" }],
+            ["delete_note", { path: "MCP\\a.md" }],
+        ];
+        for (const [name, args] of bad) {
+            let answer: string;
+            try {
+                answer = await call(name, args);
+            } catch (err) {
+                answer = (err as Error).message;
+            }
+            assert.match(answer, /use '\/' to separate folders/, `${name} ${JSON.stringify(args)}`);
+        }
+        const root = (vault as any).root as string;
+        assert.deepEqual((await readdir(root)).filter((n) => n.includes("\\")), [], "no file named with a backslash at the root");
+        assert.equal(await vault.readNote("Raw/r1.md"), "v1");
+        assert.equal(await vault.readNote("MCP/a.md"), "a");
+    });
+
+    it("refuses a folder with a backslash in list_notes and search_notes", async () => {
+        const { call } = await setup("MCP");
+        const msg = "Invalid folder: use '/' to separate folders (backslashes are not allowed).";
+        assert.equal(await call("list_notes", { folder: "MCP\\sub" }), msg);
+        assert.equal(await call("search_notes", { terms: ["x"], folder: "MCP\\sub" }), msg);
+    });
 
     it("create-only: write_note creates new notes but never overwrites", async () => {
         const { vault, call } = await setup("MCP,Raw:create");
