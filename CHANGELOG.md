@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Features
+- **Plugins (opt-in, `PLUGINS`).** Add your own tools without forking: `PLUGINS=a,b` loads `a` and `b` from `plugins/` in `DATA_DIR` (or `PLUGIN_DIR`), `PLUGINS=all` loads every plugin there; unset, nothing loads. Each plugin registers tools during setup through a small frozen context whose vault calls go through the built-in tools' write path, so they get the same `READ_ONLY` and `WRITE_FOLDERS` checks and the same answers. A listed name with no plugin file, a plugin that fails to load, a built-in tool's name (even one switched off), a reused tool name, a tool that `tools/list` couldn't show (`parameters`, or an `outputSchema`, that isn't an object schema such as `ctx.z.object({...})` once converted to JSON Schema, a type JSON Schema can't carry such as `ctx.z.date()`, a `description`, `annotations` or `_meta` of the wrong type, or a field plugin tools can't set such as `canAccess`), or a plugin whose loading or setup takes over 30 seconds stops startup with a message naming it, as does a plugin directory or plugin file inside `VAULT_PATH`. Without `DATA_DIR` or a home directory (unset or empty), plugins need `PLUGIN_DIR` (no `/tmp` fallback). Symlinked plugin files are followed, so a Kubernetes ConfigMap can be mounted as the directory, and each plugin is logged with its file and resolved target. Writing and reloading plugins from the agent is a planned follow-up.
+
 ### Performance
 - **Edits to one note through one instance are written together (CouchDB mode).** `edit_note` calls queued on the same note are applied in arrival order to one read and stored in one revision-checked write, at most 64 per write. A busy note costs far fewer rounds: two instances, 20 writers x 20 appends with up to 100 ms between edits, went from 395-399 of 400 landing (p95 up to 3.9 s) to 400/400 in every run (p95 0.4-1.4 s); 200 appends on a 324 KB note take 5 writes instead of 200.
 
@@ -14,6 +17,8 @@
 - **A backslash in a path could get around `WRITE_FOLDERS` in local mode.** On macOS and Linux, `MCP\x.md` passed the check for `MCP/` but was saved as a file named `MCP\x.md` at the vault root, and `Raw\a.md` could stand in for an existing create-only `Raw/a.md`. Note and attachment paths with a backslash are now refused in every mode (Obsidian doesn't allow it in names either); use `/`; a folder argument with a backslash (`list_notes`, `search_notes`, `list_attachments`) is refused the same way. Existing notes or attachments whose name contains a backslash are no longer listed, searched, read, moved or deleted through the server; rename them in Obsidian or on disk. Local-mode listings on Windows now report paths with `/`, and index entries saved with `\` by older versions are dropped on load.
 - **OAuth login in clients that require an exact resource match, such as Google Antigravity (#75).** The 401 from `/mcp` now points at `/.well-known/oauth-protected-resource/mcp`, whose `resource` is the MCP endpoint (`https://host/mcp`), the URL the client connected to. The root `/.well-known/oauth-protected-resource` is unchanged.
 - A `BASE_URL` ending in `/` produced OAuth and discovery URLs with a double slash (`https://host//oauth/token`), so OAuth logins failed. Trailing slashes are now removed, and an empty `BASE_URL` counts as unset (#75).
+- An empty `DATA_DIR`, `HOME` or `USERPROFILE` counts as unset. Before, `DATA_DIR=""` put the search index under the working directory.
+- `docker-compose.yml` keeps the MCP server's data (search index, OAuth tokens) in an `mcp_data` volume at `/data`, so it survives recreating the container.
 
 ## 0.14.0
 

@@ -1053,3 +1053,149 @@ describe("E2E: no-auth Host allowlist (DNS-rebinding)", () => {
         assert.equal(await initializeWithHost("attacker.example"), 403);
     });
 });
+
+describe("plugins at startup", () => {
+    let pluginDir: string;
+    let dataDir: string;
+    let ownVault: string;
+    before(async () => {
+        await stopServer();
+        pluginDir = await mkdtemp(join(tmpdir(), "plugins-e2e-"));
+        dataDir = await mkdtemp(join(tmpdir(), "plugins-e2e-data-"));
+        ownVault = await mkdtemp(join(tmpdir(), "plugins-e2e-vault-"));
+        // Rejects in the background while it loads, then keeps the loader waiting long enough for Node to notice.
+        await writeFile(join(pluginDir, "bg.mjs"), `export default async (ctx) => {
+    Promise.reject(new Error("background failure in bg"));
+    await new Promise((r) => setTimeout(r, 200));
+    ctx.addTool({ name: "bg_tool", description: "", parameters: ctx.z.object({}), execute: async () => "bg ok" });
+};`);
+    });
+    after(async () => {
+        await stopServer();
+        for (const d of [pluginDir, dataDir, ownVault]) await rm(d, { recursive: true, force: true });
+    });
+
+    /** Start the server expecting it to exit; resolves with its exit code and output. */
+    async function startupFailure(env: Record<string, string | undefined>): Promise<{ code: unknown; output: string }> {
+        const child = spawn(NODE_BIN, ["dist/main.js"], { env: env as NodeJS.ProcessEnv, stdio: "pipe" });
+        let output = "";
+        child.stdout?.on("data", (d) => { output += d.toString(); });
+        child.stderr?.on("data", (d) => { output += d.toString(); });
+        const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+        const code = await new Promise((r) => child.on("exit", r));
+        clearTimeout(timer);
+        return { code, output };
+    }
+
+    it("a rejection in a plugin's background code while plugins load doesn't end the server", async () => {
+        await startServer({ VAULT_PATH: ownVault, VAULT_NAME: "PluginVault", DATA_DIR: dataDir, PLUGINS: "bg", PLUGIN_DIR: pluginDir });
+        assert.equal(await callTool("bg_tool"), "bg ok");
+        assert.match(serverLogs, /Unhandled rejection: .*background failure in bg/);
+        assert.match(serverLogs, /Plugin loaded: bg \(bg\.mjs -> .*bg\.mjs\)/);
+        await stopServer();
+    });
+
+    it("with no DATA_DIR, HOME or USERPROFILE it refuses to load plugins instead of using /tmp", async () => {
+        const env: Record<string, string | undefined> = { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, PLUGINS: "bg" };
+        for (const k of ["HOME", "USERPROFILE", "DATA_DIR", "PLUGIN_DIR"]) delete env[k];
+        const { code, output } = await startupFailure(env);
+        assert.equal(code, 1, output);
+        assert.match(output, /set PLUGIN_DIR/);
+    });
+
+    it("treats an empty DATA_DIR, HOME and USERPROFILE as unset: no plugin directory under the working directory", async () => {
+        const env: Record<string, string | undefined> = { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, PLUGINS: "bg", DATA_DIR: "", HOME: "", USERPROFILE: "" };
+        delete env.PLUGIN_DIR;
+        const { code, output } = await startupFailure(env);
+        assert.equal(code, 1, output);
+        assert.match(output, /unset or empty, .*set PLUGIN_DIR/);
+    });
+
+    it("refuses to start when a plugin tool's parameters aren't a schema (it would break tools/list for every tool)", async () => {
+        await writeFile(join(pluginDir, "plain.mjs"), `export default (ctx) => ctx.addTool({ name: "plain_tool", description: "", parameters: { path: ctx.z.string() }, execute: async () => "" });`);
+        try {
+            const { code, output } = await startupFailure({ ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGINS: "plain", PLUGIN_DIR: pluginDir });
+            assert.equal(code, 1, output);
+            assert.match(output, /plugin plain\.mjs: tool plain_tool needs parameters \(a schema such as ctx\.z\.object/);
+        } finally {
+            await rm(join(pluginDir, "plain.mjs"), { force: true });
+        }
+    });
+
+    it("refuses to start when a plugin tool's schema can't be listed (before, it loaded and tools/list failed)", async () => {
+        const env = { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGIN_DIR: pluginDir };
+        const cases: Array<[string, string, RegExp]> = [
+            ["dated", "parameters: ctx.z.object({ when: ctx.z.date() })", /plugin dated\.mjs: tool dated_tool's parameters can't be listed as JSON Schema \(Date cannot be represented in JSON Schema\)/],
+            ["texty", "parameters: ctx.z.string()", /plugin texty\.mjs: tool texty_tool's parameters must be ctx\.z\.object\(\{\.\.\.\}\) at the top, which MCP clients require \(it lists as type "string"\)/],
+            ["outish", "parameters: ctx.z.object({}), outputSchema: { ok: ctx.z.boolean() }", /plugin outish\.mjs: tool outish_tool's outputSchema must be a schema such as ctx\.z\.object/],
+        ];
+        for (const [name, fields, message] of cases) {
+            await writeFile(join(pluginDir, `${name}.mjs`), `export default (ctx) => ctx.addTool({ name: "${name}_tool", description: "", ${fields}, execute: async () => "" });`);
+            try {
+                const { code, output } = await startupFailure({ ...env, PLUGINS: name });
+                assert.equal(code, 1, output);
+                assert.match(output, message);
+            } finally {
+                await rm(join(pluginDir, `${name}.mjs`), { force: true });
+            }
+        }
+    });
+
+    it("a plugin tool with an object schema and an object outputSchema is listed by both MCP clients", async () => {
+        await writeFile(join(pluginDir, "shaped.mjs"), `export default (ctx) => ctx.addTool({ name: "shaped_tool", description: "d", annotations: { readOnlyHint: true },
+    parameters: ctx.z.object({ path: ctx.z.string() }), outputSchema: ctx.z.object({ ok: ctx.z.boolean() }), execute: async () => "" });`);
+        try {
+            await startServer({ VAULT_PATH: ownVault, VAULT_NAME: "PluginVault", DATA_DIR: dataDir, PLUGINS: "shaped", PLUGIN_DIR: pluginDir });
+            const url = new URL(BASE);
+            const requestInit = { headers: { Authorization: `Bearer ${AUTH}` } };
+            const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+            const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+            const v2: any = await import("@modelcontextprotocol/client");
+            const clients: Array<[string, any, any]> = [
+                ["sdk 1.x", new Client({ name: "e2e-shaped-1", version: "1.0" }), new StreamableHTTPClientTransport(url, { requestInit })],
+                ["client 2.x", new v2.Client({ name: "e2e-shaped-2", version: "1.0" }), new v2.StreamableHTTPClientTransport(url, { requestInit })],
+            ];
+            for (const [label, client, transport] of clients) {
+                await client.connect(transport);
+                const tool = (await client.listTools()).tools.find((t: any) => t.name === "shaped_tool");
+                await client.close();
+                assert.equal(tool?.inputSchema.type, "object", label);
+                assert.equal(tool?.outputSchema?.type, "object", label);
+            }
+        } finally {
+            await stopServer();
+            await rm(join(pluginDir, "shaped.mjs"), { force: true });
+        }
+    });
+
+    it("logs which plugin it is loading before importing it, so a plugin stuck in a synchronous loop can be found", async () => {
+        await writeFile(join(pluginDir, "spin.mjs"), "for (;;) {}\nexport default () => {};");
+        const child = spawn(NODE_BIN, ["dist/main.js"], { env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGINS: "spin", PLUGIN_DIR: pluginDir }, stdio: "pipe" });
+        let output = "";
+        child.stdout?.on("data", (d) => { output += d.toString(); });
+        child.stderr?.on("data", (d) => { output += d.toString(); });
+        try {
+            const start = Date.now();
+            while (!/Plugin loading: spin \(spin\.mjs -> .*spin\.mjs\)/.test(output) && Date.now() - start < 10000) await new Promise((r) => setTimeout(r, 50));
+            assert.match(output, /Plugin loading: spin \(spin\.mjs -> .*spin\.mjs\)/);
+            assert.doesNotMatch(output, /Plugin loaded: spin/);
+        } finally {
+            child.kill("SIGKILL");
+            await new Promise((r) => child.on("exit", r));
+            await rm(join(pluginDir, "spin.mjs"), { force: true });
+        }
+    });
+
+    it("refuses to start when the plugin directory is inside VAULT_PATH", async () => {
+        const inVault = join(ownVault, "plugins");
+        await mkdir(inVault, { recursive: true });
+        await writeFile(join(inVault, "bg.mjs"), "export default () => {};");
+        try {
+            const { code, output } = await startupFailure({ ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGINS: "bg", PLUGIN_DIR: inVault });
+            assert.equal(code, 1, output);
+            assert.match(output, /plugin directory .* is inside VAULT_PATH/);
+        } finally {
+            await rm(inVault, { recursive: true, force: true });
+        }
+    });
+});
