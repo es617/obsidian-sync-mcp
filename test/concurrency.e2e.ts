@@ -12,7 +12,8 @@
  *     -e COUCHDB_USER=admin -e COUCHDB_PASSWORD=test couchdb:3
  *
  * Override with TEST_COUCHDB_URL / TEST_COUCHDB_USER / TEST_COUCHDB_PASSWORD /
- * TEST_COUCHDB_DATABASE (default concurrencyvault);
+ * TEST_COUCHDB_DATABASE (default concurrencyvault; a name given here must
+ * contain "test", so a typo can't drop a real vault);
  * CONCURRENCY_INSTANCES (default 2) sets how many server instances share the database.
  *
  * Scenarios (each prints PASS or FAIL; the run exits 1 on any FAIL):
@@ -60,6 +61,12 @@ const COUCH = (process.env.TEST_COUCHDB_URL ?? "http://localhost:5985").replace(
 const COUCH_USER = process.env.TEST_COUCHDB_USER ?? "admin";
 const COUCH_PASSWORD = process.env.TEST_COUCHDB_PASSWORD ?? "test";
 const DB = process.env.TEST_COUCHDB_DATABASE ?? "concurrencyvault";
+if (process.env.TEST_COUCHDB_DATABASE !== undefined && !DB.toLowerCase().includes("test")) {
+    console.error(`TEST_COUCHDB_DATABASE=${JSON.stringify(DB)} refused: this harness drops and recreates that database, so its name must contain "test".`);
+    process.exit(2);
+}
+/** The database's URL path segment. */
+const DB_PATH = encodeURIComponent(DB);
 const AUTH = "concurrency-test-token";
 /** CONCURRENCY_INSTANCES=1 runs every worker against a single instance. */
 const INSTANCES = Number(process.env.CONCURRENCY_INSTANCES ?? 2);
@@ -160,7 +167,7 @@ async function stopServer(server: Server): Promise<void> {
 // --- Independent read of a note, straight from CouchDB, every live leaf ---
 
 async function couch(path: string, init: RequestInit = {}): Promise<any> {
-    const resp = await fetch(`${COUCH}/${DB}${path}`, { ...init, headers: { ...couchAuth, "Content-Type": "application/json", ...(init.headers ?? {}) } });
+    const resp = await fetch(`${COUCH}/${DB_PATH}${path}`, { ...init, headers: { ...couchAuth, "Content-Type": "application/json", ...(init.headers ?? {}) } });
     return await resp.json();
 }
 
@@ -377,8 +384,8 @@ function retriesLogged(servers: Server[]): number {
 
 // --- Main ---
 
-await fetch(`${COUCH}/${DB}`, { method: "DELETE", headers: couchAuth });
-const created = await fetch(`${COUCH}/${DB}`, { method: "PUT", headers: couchAuth });
+await fetch(`${COUCH}/${DB_PATH}`, { method: "DELETE", headers: couchAuth });
+const created = await fetch(`${COUCH}/${DB_PATH}`, { method: "PUT", headers: couchAuth });
 if (!created.ok) throw new Error(`could not create ${DB}: ${created.status}`);
 
 const loadArg = process.argv.indexOf("--load");
