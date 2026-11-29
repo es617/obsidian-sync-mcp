@@ -44,7 +44,8 @@ const COUCHDB_CASE_SENSITIVE = process.env.COUCHDB_CASE_SENSITIVE === "true";
 const COUCHDB_PATH_NORMALIZATION = process.env.COUCHDB_PATH_NORMALIZATION;
 const VAULT_NAME = process.env.VAULT_NAME ?? "MyVault";
 const PORT = parseInt(process.env.PORT ?? "8787");
-const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
+// Trailing slashes would give //oauth/... and //.well-known/... URLs; empty means unset.
+const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
 const READ_ONLY = process.env.READ_ONLY === "true";
 let WRITE_FOLDERS: WriteScope;

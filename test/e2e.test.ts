@@ -140,6 +140,37 @@ describe("E2E: Auth", () => {
     });
 });
 
+describe("E2E: BASE_URL with a trailing slash (#75)", () => {
+    const origin = `http://localhost:${PORT}`;
+
+    it("doesn't double the slashes in OAuth and discovery URLs", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", BASE_URL: `${origin}/` });
+        try {
+            const noDouble = (u: string) => !u.replace(/^https?:\/\//, "").includes("//");
+            const as = (await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json()) as any;
+            assert.equal(as.issuer, origin);
+            for (const key of ["authorization_endpoint", "token_endpoint", "registration_endpoint"]) {
+                assert.ok(noDouble(as[key]), `${key}: ${as[key]}`);
+            }
+            const pr = (await (await fetch(`${origin}/.well-known/oauth-protected-resource`)).json()) as any;
+            assert.equal(pr.resource, origin);
+            assert.deepEqual(pr.authorization_servers, [origin]);
+            const resp = await fetch(BASE, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1.0" } } }),
+            });
+            assert.equal(resp.status, 401);
+            const hint = /resource_metadata="([^"]+)"/.exec(resp.headers.get("www-authenticate") ?? "")?.[1] ?? "";
+            assert.ok(hint.startsWith(`${origin}/.well-known/`) && noDouble(hint), hint);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
 describe("E2E: search_notes", () => {
     it("opens with the index status line and returns a hit with a snippet, never the body", async () => {
         const text = await callTool("search_notes", { terms: ["hello"] });
