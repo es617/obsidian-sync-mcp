@@ -1,5 +1,5 @@
 import { FastMCP } from "fastmcp";
-import { join } from "path";
+import { join, sep } from "path";
 import { createHash } from "crypto";
 import { watch, readFileSync, statSync } from "fs";
 import { stat } from "fs/promises";
@@ -46,7 +46,10 @@ const COUCHDB_CASE_SENSITIVE = process.env.COUCHDB_CASE_SENSITIVE === "true";
 const COUCHDB_PATH_NORMALIZATION = process.env.COUCHDB_PATH_NORMALIZATION;
 const VAULT_NAME = process.env.VAULT_NAME ?? "MyVault";
 const PORT = parseInt(process.env.PORT ?? "8787");
-const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
+// Trailing slashes would give //oauth/... and //.well-known/... URLs; empty means unset.
+const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
+/** Path of the MCP endpoint; the protected resource clients connect to is BASE_URL + MCP_ENDPOINT. */
+const MCP_ENDPOINT = "/mcp";
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
 const READ_ONLY = process.env.READ_ONLY === "true";
 // Plugins (see plugins.ts): off unless PLUGINS names some, or is `all`.
@@ -365,7 +368,7 @@ if (VAULT_PATH) {
     const pending = new Map<string, ReturnType<typeof setTimeout>>();
     fsWatcher = watch(VAULT_PATH, { recursive: true }, (event, filename) => {
         if (!filename) return;
-        const changedPath = filename.replace(/\\/g, "/");
+        const changedPath = filename.split(sep).join("/");
         if (ATTACHMENTS_ENABLED && isValidAttachmentPath(changedPath)) {
             if (pending.has(changedPath)) clearTimeout(pending.get(changedPath)!);
             pending.set(changedPath, setTimeout(() => handleAttachmentChange(changedPath), 100));
@@ -451,11 +454,13 @@ if (AUTH_TOKEN) {
         if (auth?.validateToken(header)) {
             return { authenticated: true };
         }
-        // RFC 9728: point strict clients (e.g. Gemini) at the resource
-        // metadata; Claude probes /.well-known directly but others rely on this.
+        // RFC 9728: point clients at the metadata for this endpoint, whose
+        // `resource` is the URL they connected to (BASE_URL/mcp). Antigravity
+        // refuses a resource that doesn't match it (#75). The root document
+        // stays as it was for clients that probe /.well-known directly.
         throw new Response("Unauthorized", {
             status: 401,
-            headers: { "WWW-Authenticate": `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource"` },
+            headers: { "WWW-Authenticate": `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource${MCP_ENDPOINT}"` },
         });
     };
     console.log("Auth enabled (password-gated OAuth).");
@@ -489,7 +494,7 @@ const toolNames = trackToolNames(server);
 
 if (AUTH_TOKEN) {
     const tokenPath = join(dataDir, "auth-tokens.json");
-    auth = mountPasswordAuth(server.getApp(), BASE_URL, AUTH_TOKEN, tokenPath);
+    auth = mountPasswordAuth(server.getApp(), BASE_URL, AUTH_TOKEN, tokenPath, MCP_ENDPOINT);
     await auth.loadTokens();
 }
 
@@ -576,6 +581,6 @@ setInterval(async () => {
 declareUtf8Charset();
 server.start({
     transportType: "httpStream",
-    httpStream: { port: PORT, endpoint: "/mcp", host: process.env.HOST ?? "0.0.0.0" },
+    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0" },
 });
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);

@@ -247,6 +247,11 @@ describe("list_attachments", () => {
     }
     const paths = (out: string) => [...out.matchAll(/\[([^\]]+)\]\(obsidian:/g)].map((m) => m[1]);
 
+    it("refuses a folder with a backslash instead of listing nothing", async () => {
+        const { call } = populated();
+        assert.equal(await call("list_attachments", { folder: "Attachments\\sub" }), "Invalid folder: use '/' to separate folders (backslashes are not allowed).");
+    });
+
     it("lists by name with size, date and references, hiding extensions not allowed", async () => {
         const out = await populated().call("list_attachments", {});
         assert.deepEqual(paths(out), ["Attachments/old.jpg", "Attachments/shot.png", "Attachments/sub/diagram.png", "docs/report.pdf"]);
