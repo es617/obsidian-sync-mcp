@@ -101,6 +101,16 @@ describe("OAuth Discovery", () => {
         assert.deepEqual(body.authorization_servers, [baseUrl]);
     });
 
+    it("serves metadata for the MCP endpoint, naming the endpoint as the resource", async () => {
+        const { app, baseUrl } = setup();
+        const resp = await app.request("/.well-known/oauth-protected-resource/mcp");
+        assert.equal(resp.status, 200);
+        const body = (await resp.json()) as any;
+        assert.equal(body.resource, `${baseUrl}/mcp`);
+        assert.deepEqual(body.authorization_servers, [baseUrl]);
+        assert.deepEqual(body.scopes_supported, ["mcp"]);
+    });
+
     it("serves authorization server metadata with S256", async () => {
         const { app, baseUrl } = setup();
         const resp = await app.request("/.well-known/oauth-authorization-server");
