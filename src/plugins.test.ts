@@ -488,6 +488,10 @@ describe("plugin tools: names, registration and the context", () => {
             await assert.rejects(loaded, /plugin p\.mjs failed during setup: .*plugin p\.mjs: tool p_tool needs parameters \(a schema such as ctx\.z\.object\(\{\.\.\.\}\)\) and execute\./, params);
             assert.ok(!tools.some((t) => t.name === "p_tool"), `${params}: nothing registered`);
         }
+        // A class instance: addTool copies own fields only, so the execute method is lost (README, "Writing plugins").
+        const cls = `class T { name = "c_tool"; description = ""; constructor(z) { this.parameters = z.object({}); } async execute() { return ""; } }
+export default (ctx) => ctx.addTool(new T(ctx.z));`;
+        await assert.rejects((await load({ "c.mjs": cls })).loaded, /tool c_tool needs parameters \(a schema such as ctx\.z\.object\(\{\.\.\.\}\)\) and execute\./);
         const { loaded, tools } = await load({ "p.mjs": withParams("ctx.z.object({ path: ctx.z.string() })") });
         await loaded;
         assert.ok(tools.some((t) => t.name === "p_tool"), "a z.object schema loads");
