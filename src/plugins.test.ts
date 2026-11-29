@@ -250,7 +250,7 @@ describe("PLUGINS selects what loads", () => {
         assert.ok(!runs().includes(c), "an unlisted plugin's code never runs");
     });
 
-    it("logs each plugin it loads with its name, its file and the file it resolves to", async () => {
+    it("logs each plugin before and after it loads, with its name, its file and the file it resolves to", async () => {
         const [a, b, c] = [unique("log-a"), unique("log-b"), unique("log-c")];
         const { pluginDir, load } = await folder({ [`${a}.mjs`]: marked(a), [`${b}.js`]: marked(b) });
         // c is a ConfigMap-style key: a symlink through ..data to a timestamped directory.
@@ -268,10 +268,9 @@ describe("PLUGINS selects what loads", () => {
             console.log = original;
         }
         const real = await realpath(pluginDir);
-        assert.deepEqual(lines.filter((l) => l.startsWith("Plugin ")), [
-            `Plugin loaded: ${a} (${a}.mjs -> ${join(real, `${a}.mjs`)})`,
-            `Plugin loaded: ${c} (${c}.mjs -> ${join(real, "..2026_01_01_00_00_00.000000002", `${c}.mjs`)})`,
-        ]);
+        const ta = `${a} (${a}.mjs -> ${join(real, `${a}.mjs`)})`;
+        const tc = `${c} (${c}.mjs -> ${join(real, "..2026_01_01_00_00_00.000000002", `${c}.mjs`)})`;
+        assert.deepEqual(lines.filter((l) => l.startsWith("Plugin ")), [`Plugin loading: ${ta}`, `Plugin loaded: ${ta}`, `Plugin loading: ${tc}`, `Plugin loaded: ${tc}`]);
     });
 
     it("all loads every plugin in the directory", async () => {
@@ -673,6 +672,20 @@ describe("plugin answers match the built-in tools", () => {
         }
         assert.match(await call("shift_note", { from: "MCP/a.md", to: "MCP/b.md" }), /Choose another path\.$/);
         assert.match(await call("put_note", { path: "Raw/a.md", content: "x" }), /^Write access denied: .*The note already exists; choose a new path\.$/);
+    });
+
+    it("listNotes with a backslash folder is refused with list_notes's answer, not an empty list", async () => {
+        const root = await mkdtemp(join(dir, "v-"));
+        const local = new LocalVault(root);
+        await local.writeNote("MCP/a.md", "text");
+        const call = await both(local);
+        const builtIn = await call("list_notes", { folder: "MCP\\" });
+        assert.match(builtIn, /^Invalid folder: use '\/' to separate folders/);
+        const v = guardedVault(local, new SearchIndex(), null, false);
+        await assert.rejects(v.listNotes("MCP\\"), (err: unknown) => err instanceof PluginWriteError && err.message === builtIn);
+        await assert.rejects(v.listNotes(5 as any), (err: unknown) => err instanceof PluginWriteError && /^listNotes: folder must be a string, got a number\.$/.test(err.message));
+        assert.deepEqual(await v.listNotes("MCP/"), ["MCP/a.md"]);
+        assert.deepEqual(await v.listNotes(), ["MCP/a.md"]);
     });
 
     it("writeNote gets write_note's retry budget", async () => {

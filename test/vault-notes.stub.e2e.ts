@@ -15,6 +15,9 @@ import assert from "node:assert/strict";
 import { MAX_GROUP, Vault } from "../src/vault.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError } from "../src/vault-backend.js";
 import { LiveSyncError } from "../lib/livesync-commonlib/src/common/LSError.ts";
+import { guardedVault, PluginWriteError } from "../src/plugins.js";
+import { editNoteChecked } from "../src/tools.js";
+import { SearchIndex } from "../src/search.js";
 
 // tsup strips the "node:" prefix from imports, and node:test only exists under
 // that name, so load it at run time instead.
@@ -551,6 +554,32 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         assert.equal(textOf("a.md"), "written+e2+e3", "the write landed before the edits queued after it");
         assert.ok(results.every((r) => r.attempts === 1), JSON.stringify(results.map((r) => r.attempts)));
         assert.equal(puts(calls), 3, calls.join(", "));
+    });
+
+    it("plugin editNote calls join edit_note's group: one put, each edit once, a callback that returns no string refused alone", async () => {
+        const { vault, calls, seed, textOf, revOf } = stubVault();
+        seed("a.md", "base");
+        const searchIndex = new SearchIndex();
+        const plugin = guardedVault(vault, searchIndex, null, false);
+        const release = holdLock(vault, "a.md");
+        const pending = [
+            editNoteChecked(vault, searchIndex, null, "a.md", (c) => c + "+e1"),
+            plugin.editNote("a.md", (c) => c + "+p2"),
+            plugin.editNote("a.md", () => undefined as any),
+            editNoteChecked(vault, searchIndex, null, "a.md", (c) => c + "+e4"),
+            plugin.editNote("a.md", (c) => c + "+p5"),
+        ];
+        await tick();
+        await release();
+        const results = await Promise.allSettled(pending);
+        assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled"]);
+        const reason = (results[2] as PromiseRejectedResult).reason;
+        assert.ok(reason instanceof PluginWriteError && /^editNote: the callback must return the new text as a string, got undefined\./.test(reason.message), String(reason));
+        assert.equal(textOf("a.md"), "base+e1+p2+e4+p5");
+        assert.equal(puts(calls), 1, calls.join(", "));
+        // Every member, built-in or plugin, gets the text stored with the group's revision.
+        for (const i of [0, 3]) assert.deepEqual((results[i] as PromiseFulfilledResult<any>).value, { content: textOf("a.md"), revision: revOf("a.md") });
+        for (const i of [1, 4]) assert.equal((results[i] as PromiseFulfilledResult<string>).value, textOf("a.md"));
     });
 
     it("every member of a group gets the text that was written with the revision", async () => {

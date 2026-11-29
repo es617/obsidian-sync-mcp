@@ -35,6 +35,7 @@ import type { SearchIndex } from "./search.js";
 import type { WriteScope } from "./write-scope.js";
 import { deleteNoteChecked, editNoteChecked, moveNoteChecked, writeNoteChecked } from "./tools.js";
 import { READ_ONLY_MESSAGE } from "./vault-readonly.js";
+import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 /** A write a plugin asked for was refused; the message is meant for the agent. */
 export class PluginWriteError extends Error {
@@ -51,9 +52,11 @@ export interface PluginVault {
     /** Create or replace a note, as write_note does; `createOnly` never replaces. */
     writeNote(path: string, content: string, options?: { createOnly?: boolean }): Promise<void>;
     /**
-     * Change a note's text as edit_note does; returns the new text. `apply`
+     * Change a note's text as edit_note does; returns the note's new text. `apply`
      * must return a string and may run more than once (CouchDB retries), so it
-     * must have no side effects.
+     * must have no side effects. In CouchDB mode edits queued on one note are
+     * written together, so the text `apply` gets can already hold other
+     * callers' edits, and so can the text returned.
      */
     editNote(path: string, apply: (content: string) => string): Promise<string>;
     deleteNote(path: string): Promise<void>;
@@ -211,7 +214,12 @@ export function guardedVault(vault: VaultBackend, searchIndex: SearchIndex, writ
     return Object.freeze<PluginVault>({
         readNote: (path) => vault.readNote(path),
         getMetadata: (path) => vault.getMetadata(path),
-        listNotes: (folder) => vault.listNotes(folder),
+        async listNotes(folder) {
+            if (folder !== undefined && typeof folder !== "string") refuse(`listNotes: folder must be a string, got ${kindOf(folder)}.`);
+            // As list_notes answers; the backend would list nothing.
+            if (folder?.includes("\\")) refuse(BACKSLASH_FOLDER_MESSAGE);
+            return vault.listNotes(folder);
+        },
         async writeNote(path, content, options) {
             text("writeNote", "path", path);
             text("writeNote", "content", content);
@@ -412,6 +420,8 @@ export async function loadPlugins(dir: string, policy: PluginPolicy, options: Lo
     for (const { name, file, target } of selected) {
         // Each plugin gets its own vault object, so one can't change what another calls.
         const vault = guardedVault(options.vault, options.searchIndex, options.writeFolders, options.readOnly);
+        // The deadline can't interrupt a synchronous loop; this line says which plugin it is in.
+        console.log(`Plugin loading: ${name} (${file} -> ${target})`);
         await loadPlugin(target, vault, options, file);
         console.log(`Plugin loaded: ${name} (${file} -> ${target})`);
     }

@@ -1168,6 +1168,24 @@ describe("plugins at startup", () => {
         }
     });
 
+    it("logs which plugin it is loading before importing it, so a plugin stuck in a synchronous loop can be found", async () => {
+        await writeFile(join(pluginDir, "spin.mjs"), "for (;;) {}\nexport default () => {};");
+        const child = spawn(NODE_BIN, ["dist/main.js"], { env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGINS: "spin", PLUGIN_DIR: pluginDir }, stdio: "pipe" });
+        let output = "";
+        child.stdout?.on("data", (d) => { output += d.toString(); });
+        child.stderr?.on("data", (d) => { output += d.toString(); });
+        try {
+            const start = Date.now();
+            while (!/Plugin loading: spin \(spin\.mjs -> .*spin\.mjs\)/.test(output) && Date.now() - start < 10000) await new Promise((r) => setTimeout(r, 50));
+            assert.match(output, /Plugin loading: spin \(spin\.mjs -> .*spin\.mjs\)/);
+            assert.doesNotMatch(output, /Plugin loaded: spin/);
+        } finally {
+            child.kill("SIGKILL");
+            await new Promise((r) => child.on("exit", r));
+            await rm(join(pluginDir, "spin.mjs"), { force: true });
+        }
+    });
+
     it("refuses to start when the plugin directory is inside VAULT_PATH", async () => {
         const inVault = join(ownVault, "plugins");
         await mkdir(inVault, { recursive: true });
