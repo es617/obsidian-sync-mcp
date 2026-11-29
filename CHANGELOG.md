@@ -7,8 +7,8 @@
 
 ### Changed
 - Edits written together answer with the same `Revision:`, the revision of the write that stored them, and share one retry budget: a group that keeps losing to other writers is refused as a whole.
-- An edit that can't apply is refused on its own; if CouchDB won't store a group's write for a reason other than a conflict, its edits are written one at a time, so only an edit that fails by itself is refused.
-- A `delete_note`, `move_note` or `write_note` arriving while edits of the same note are queued can now run before them.
+- An edit that can't apply is refused on its own; if CouchDB certainly stored nothing of a group's write (a body too large, say), its edits are written one at a time, so only an edit that fails by itself is refused. Any other failure of a group's write is answered to every edit in it, as to a single edit.
+- A `delete_note`, `move_note`, `write_note` or pinned `edit_note` (with `expected_revision`) arriving while edits of the same note are queued can now run before them.
 
 ## 0.14.0
 
