@@ -10,6 +10,11 @@
 - An edit that can't apply is refused on its own; if CouchDB certainly stored nothing of a group's write (a body too large, say), its edits are written one at a time, so only an edit that fails by itself is refused. Any other failure of a group's write is answered to every edit in it, as to a single edit.
 - A `delete_note`, `move_note`, `write_note` or pinned `edit_note` (with `expected_revision`) arriving while edits of the same note are queued can now run before them.
 
+### Fixes
+- **A backslash in a path could get around `WRITE_FOLDERS` in local mode.** On macOS and Linux, `MCP\x.md` passed the check for `MCP/` but was saved as a file named `MCP\x.md` at the vault root, and `Raw\a.md` could stand in for an existing create-only `Raw/a.md`. Note and attachment paths with a backslash are now refused in every mode (Obsidian doesn't allow it in names either); use `/`; a folder argument with a backslash (`list_notes`, `search_notes`, `list_attachments`) is refused the same way. Existing notes or attachments whose name contains a backslash are no longer listed, searched, read, moved or deleted through the server; rename them in Obsidian or on disk. Local-mode listings on Windows now report paths with `/`, and index entries saved with `\` by older versions are dropped on load.
+- **OAuth login in clients that require an exact resource match, such as Google Antigravity (#75).** The 401 from `/mcp` now points at `/.well-known/oauth-protected-resource/mcp`, whose `resource` is the MCP endpoint (`https://host/mcp`), the URL the client connected to. The root `/.well-known/oauth-protected-resource` is unchanged.
+- A `BASE_URL` ending in `/` produced OAuth and discovery URLs with a double slash (`https://host//oauth/token`), so OAuth logins failed. Trailing slashes are now removed, and an empty `BASE_URL` counts as unset (#75).
+
 ## 0.14.0
 
 ### Features

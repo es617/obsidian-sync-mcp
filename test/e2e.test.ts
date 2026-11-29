@@ -140,6 +140,76 @@ describe("E2E: Auth", () => {
     });
 });
 
+describe("E2E: OAuth resource metadata for the MCP endpoint (#75)", () => {
+    const origin = `http://localhost:${PORT}`;
+    const sdkAuth = "@modelcontextprotocol/sdk/client/auth.js";
+
+    it("the 401 points at metadata whose resource is the MCP endpoint", async () => {
+        const resp = await fetch(BASE, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1.0" } } }),
+        });
+        assert.equal(resp.status, 401);
+        const url = /resource_metadata="([^"]+)"/.exec(resp.headers.get("www-authenticate") ?? "")?.[1];
+        assert.equal(url, `${origin}/.well-known/oauth-protected-resource/mcp`);
+        const meta = (await (await fetch(url!)).json()) as any;
+        assert.equal(meta.resource, BASE);
+        assert.deepEqual(meta.authorization_servers, [origin]);
+    });
+
+    it("keeps the root document naming the origin", async () => {
+        const meta = (await (await fetch(`${origin}/.well-known/oauth-protected-resource`)).json()) as any;
+        assert.equal(meta.resource, origin);
+    });
+
+    it("the MCP SDK client discovers and accepts it, with and without the hint", async () => {
+        const { discoverOAuthProtectedResourceMetadata, selectResourceURL } = await import(sdkAuth);
+        const provider = {} as any;
+        const hinted = await discoverOAuthProtectedResourceMetadata(BASE, { resourceMetadataUrl: new URL(`${origin}/.well-known/oauth-protected-resource/mcp`) });
+        assert.equal(String(await selectResourceURL(BASE, provider, hinted)), BASE);
+        // Probing on its own: path-aware first, then the root
+        const probed = await discoverOAuthProtectedResourceMetadata(BASE);
+        assert.equal(probed.resource, BASE);
+        // The root document, as a client that only reads /.well-known sees it
+        const root = (await (await fetch(`${origin}/.well-known/oauth-protected-resource`)).json()) as any;
+        await assert.doesNotReject(() => selectResourceURL(BASE, provider, root));
+    });
+});
+
+describe("E2E: BASE_URL with a trailing slash (#75)", () => {
+    const origin = `http://localhost:${PORT}`;
+
+    it("doesn't double the slashes in OAuth and discovery URLs", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", BASE_URL: `${origin}/` });
+        try {
+            const noDouble = (u: string) => !u.replace(/^https?:\/\//, "").includes("//");
+            const as = (await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json()) as any;
+            assert.equal(as.issuer, origin);
+            for (const key of ["authorization_endpoint", "token_endpoint", "registration_endpoint"]) {
+                assert.ok(noDouble(as[key]), `${key}: ${as[key]}`);
+            }
+            const pr = (await (await fetch(`${origin}/.well-known/oauth-protected-resource`)).json()) as any;
+            assert.equal(pr.resource, origin);
+            assert.deepEqual(pr.authorization_servers, [origin]);
+            const resp = await fetch(BASE, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1.0" } } }),
+            });
+            assert.equal(resp.status, 401);
+            const hint = /resource_metadata="([^"]+)"/.exec(resp.headers.get("www-authenticate") ?? "")?.[1] ?? "";
+            assert.equal(hint, `${origin}/.well-known/oauth-protected-resource/mcp`);
+            const mcpMeta = (await (await fetch(hint)).json()) as any;
+            assert.equal(mcpMeta.resource, BASE);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
 describe("E2E: search_notes", () => {
     it("opens with the index status line and returns a hit with a snippet, never the body", async () => {
         const text = await callTool("search_notes", { terms: ["hello"] });

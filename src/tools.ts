@@ -6,6 +6,7 @@ import type { SearchIndex } from "./search.js";
 import { allowedActions, checkWrite, describeFolders, describeWriteScope, type WriteScope } from "./write-scope.js";
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
+import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 const debugLogging = process.env.LOG_LEVEL === "debug";
 
@@ -234,6 +235,7 @@ export function registerTools(
                 .describe("Max number of notes to return. Default 100."),
         }),
         execute: async ({ folder, name, tag, sort_by, modified_after, limit }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             // Use search index (works with encrypted vaults), fall back to vault
             let notes = searchIndex.listWithMtime(folder);
             let vaultTotal: number | null = searchIndex.size;
@@ -327,6 +329,7 @@ export function registerTools(
                 .describe(`Max hits to return, default and maximum ${SEARCH_MAX_HITS}.`),
         }),
         execute: async ({ terms, folder, tag, modified_after, limit }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             const cleanTerms = cleanSearchTerms(terms);
             if (cleanTerms.length === 0) {
                 return "Give at least one term.";

@@ -15,6 +15,7 @@ import type { SearchIndex } from "./search.js";
 import { allowedActions, checkWrite, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
 import { validateAttachmentPath, attachmentExtension } from "./attachment-path.js";
 import { UPLOAD_ROUTE_PREFIX, type UploadRegistry } from "./uploads.js";
+import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 export const LIST_ATTACHMENTS_DEFAULT_LIMIT = 100;
 
@@ -135,6 +136,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             limit: z.coerce.number().int().positive().optional().describe(`Max entries, default ${LIST_ATTACHMENTS_DEFAULT_LIMIT}.`),
         }),
         execute: async ({ folder, name, extension, unreferenced, sort_by, limit }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             const refs = searchIndex.attachmentReferenceMap();
             let items = searchIndex
                 .listAttachments(folder)
