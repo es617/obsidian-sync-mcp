@@ -17,6 +17,7 @@ import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
+import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
@@ -166,8 +167,7 @@ console.log("Vault ready.");
 if (READ_ONLY) vault = readOnlyVault(vault);
 
 // --- Per-vault data directory ---
-const homeDir = process.env.HOME ?? process.env.USERPROFILE;
-const baseDataDir = process.env.DATA_DIR ?? join(homeDir ?? "/tmp", ".obsidian-mcp");
+const { base: baseDataDir, forPlugins: pluginDataDir } = dataDirectories(process.env);
 const vaultId = createHash("sha256").update(VAULT_NAME).digest("hex").slice(0, 12);
 const dataDir = join(baseDataDir, vaultId);
 
@@ -541,7 +541,7 @@ process.on("unhandledRejection", (err) => {
 if (PLUGINS.kind !== "off") {
     try {
         // No plugins from the /tmp fallback data directory (pluginDirectory refuses it).
-        const pluginDir = pluginDirectory(process.env.PLUGIN_DIR, process.env.DATA_DIR !== undefined || homeDir !== undefined ? baseDataDir : null);
+        const pluginDir = pluginDirectory(process.env.PLUGIN_DIR, pluginDataDir);
         const loaded = await loadPlugins(pluginDir, PLUGINS, { server, toolNames, vault, searchIndex, vaultName: VAULT_NAME, readOnly: READ_ONLY, writeFolders: WRITE_FOLDERS, vaultPath: VAULT_PATH });
         if (loaded.length === 0) console.log(`Plugins: none found in ${pluginDir}.`);
     } catch (err) {

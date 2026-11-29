@@ -1033,6 +1033,14 @@ describe("plugins at startup", () => {
         assert.match(output, /set PLUGIN_DIR/);
     });
 
+    it("treats an empty DATA_DIR, HOME and USERPROFILE as unset: no plugin directory under the working directory", async () => {
+        const env: Record<string, string | undefined> = { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, PLUGINS: "bg", DATA_DIR: "", HOME: "", USERPROFILE: "" };
+        delete env.PLUGIN_DIR;
+        const { code, output } = await startupFailure(env);
+        assert.equal(code, 1, output);
+        assert.match(output, /unset or empty, .*set PLUGIN_DIR/);
+    });
+
     it("refuses to start when a plugin tool's parameters aren't a schema (it would break tools/list for every tool)", async () => {
         await writeFile(join(pluginDir, "plain.mjs"), `export default (ctx) => ctx.addTool({ name: "plain_tool", description: "", parameters: { path: ctx.z.string() }, execute: async () => "" });`);
         try {

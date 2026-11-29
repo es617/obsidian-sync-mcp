@@ -225,7 +225,7 @@ export function pluginDirectory(pluginDirEnv: string | undefined, dataDir: strin
     const explicit = pluginDirEnv?.trim();
     if (explicit) return resolve(explicit);
     if (dataDir === null) {
-        throw new Error("DATA_DIR, HOME and USERPROFILE are unset, so the data directory falls back to /tmp, where any local user can add files; set PLUGIN_DIR (or DATA_DIR) to load plugins.");
+        throw new Error("DATA_DIR, HOME and USERPROFILE are unset or empty, so the data directory falls back to /tmp, where any local user can add files; set PLUGIN_DIR (or DATA_DIR) to load plugins.");
     }
     return resolve(join(dataDir, "plugins"));
 }
