@@ -481,6 +481,18 @@ describe("plugin tools: names, registration and the context", () => {
         assert.equal(await local.readNote("b.md"), "from b", "b's writeNote is the real one");
     });
 
+    it("refuses parameters that aren't a schema, which would load and then break tools/list for every tool", async () => {
+        const withParams = (params: string) => `export default (ctx) => ctx.addTool({ name: "p_tool", description: "", parameters: ${params}, execute: async () => "" });`;
+        for (const params of ["{ path: ctx.z.string() }", "{}", "{ '~standard': {} }", "null", "undefined"]) {
+            const { loaded, tools } = await load({ "p.mjs": withParams(params) });
+            await assert.rejects(loaded, /plugin p\.mjs failed during setup: .*plugin p\.mjs: tool p_tool needs parameters \(a schema such as ctx\.z\.object\(\{\.\.\.\}\)\) and execute\./, params);
+            assert.ok(!tools.some((t) => t.name === "p_tool"), `${params}: nothing registered`);
+        }
+        const { loaded, tools } = await load({ "p.mjs": withParams("ctx.z.object({ path: ctx.z.string() })") });
+        await loaded;
+        assert.ok(tools.some((t) => t.name === "p_tool"), "a z.object schema loads");
+    });
+
     it("a plugin that throws something other than an Error gets a readable message", async () => {
         await assert.rejects((await load({ "x.mjs": "export default () => { throw 42; };" })).loaded, /plugin x\.mjs failed during setup: 42$/);
         await assert.rejects((await load({ "x.mjs": "export default () => { throw { code: 'E_PLUGIN' }; };" })).loaded, /plugin x\.mjs failed during setup: \{ code: 'E_PLUGIN' \}/);

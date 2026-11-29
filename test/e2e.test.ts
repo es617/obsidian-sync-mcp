@@ -1033,6 +1033,17 @@ describe("plugins at startup", () => {
         assert.match(output, /set PLUGIN_DIR/);
     });
 
+    it("refuses to start when a plugin tool's parameters aren't a schema (it would break tools/list for every tool)", async () => {
+        await writeFile(join(pluginDir, "plain.mjs"), `export default (ctx) => ctx.addTool({ name: "plain_tool", description: "", parameters: { path: ctx.z.string() }, execute: async () => "" });`);
+        try {
+            const { code, output } = await startupFailure({ ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: ownVault, DATA_DIR: dataDir, PLUGINS: "plain", PLUGIN_DIR: pluginDir });
+            assert.equal(code, 1, output);
+            assert.match(output, /plugin plain\.mjs: tool plain_tool needs parameters \(a schema such as ctx\.z\.object/);
+        } finally {
+            await rm(join(pluginDir, "plain.mjs"), { force: true });
+        }
+    });
+
     it("refuses to start when the plugin directory is inside VAULT_PATH", async () => {
         const inVault = join(ownVault, "plugins");
         await mkdir(inVault, { recursive: true });

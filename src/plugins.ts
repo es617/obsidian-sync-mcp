@@ -365,7 +365,13 @@ export async function loadPlugin(path: string, vault: PluginVault, options: Load
             }
             if (BUILT_IN_TOOL_NAMES.has(name)) throw new Error(`${where}: ${name} is the name of a built-in tool; plugins can't use it, even when that tool is turned off.`);
             if (options.toolNames.has(name)) throw new Error(`${where}: a tool named ${name} already exists.`);
-            if (typeof execute !== "function" || !parameters) throw new Error(`${where}: tool ${name} needs parameters and execute.`);
+            // fastmcp turns parameters into JSON Schema only when a client lists
+            // tools, so a plain object ({ path: z.string() }, {}) would load and
+            // then break tools/list for every tool. Require a Standard Schema.
+            const std = (parameters as { "~standard"?: { validate?: unknown } } | null | undefined)?.["~standard"];
+            if (typeof execute !== "function" || typeof std?.validate !== "function") {
+                throw new Error(`${where}: tool ${name} needs parameters (a schema such as ctx.z.object({...})) and execute.`);
+            }
             options.server.addTool({
                 ...t,
                 name,
