@@ -689,7 +689,12 @@ async function groupOf(v: Vault, path: string, edits: string[]) {
     let release!: () => void;
     const held = (v as any).docLock.run([id], () => new Promise<void>((r) => (release = r)));
     const pending = edits.map((e) => v.updateNote(path, (c) => c + e, { maxAttempts: 10 }));
-    await new Promise((r) => setTimeout(r, 20));
+    // Release only once every edit has queued (a slow machine would otherwise split the group).
+    const queued = () => ((v as any).pendingUpdates.get(path) ?? (v as any).pendingUpdates.get(id))?.length ?? 0;
+    for (let waited = 0; queued() < edits.length; waited += 5) {
+        if (waited > 10_000) throw new Error(`only ${queued()} of ${edits.length} edits queued`);
+        await new Promise((r) => setTimeout(r, 5));
+    }
     release();
     await held;
     return await Promise.allSettled(pending);
