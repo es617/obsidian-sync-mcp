@@ -387,7 +387,7 @@ describe("plugin tools: names, registration and the context", () => {
     before(async () => { dir = await mkdtemp(join(tmpdir(), "plugin-setup-")); });
     after(async () => { await rm(dir, { recursive: true, force: true }); });
 
-    async function load(files: Record<string, string>, readOnly = false) {
+    async function load(files: Record<string, string>, readOnly = false, setupTimeoutMs?: number) {
         const pluginDir = await mkdtemp(join(dir, "p-"));
         for (const [name, code] of Object.entries(files)) await writeFile(join(pluginDir, name), code);
         const root = await mkdtemp(join(dir, "v-"));
@@ -398,7 +398,7 @@ describe("plugin tools: names, registration and the context", () => {
         const toolNames = trackToolNames(server);
         const searchIndex = new SearchIndex();
         registerTools(server as any, vault, searchIndex, "vault", readOnly, null);
-        const loaded = loadPlugins(pluginDir, { kind: "all" }, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly, writeFolders: null });
+        const loaded = loadPlugins(pluginDir, { kind: "all" }, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly, writeFolders: null, setupTimeoutMs });
         const call = (name: string, args: any) => {
             const tool = tools.find((t) => t.name === name);
             assert.ok(tool, `${name} registered`);
@@ -491,6 +491,25 @@ describe("plugin tools: names, registration and the context", () => {
         const { loaded, tools } = await load({ "p.mjs": withParams("ctx.z.object({ path: ctx.z.string() })") });
         await loaded;
         assert.ok(tools.some((t) => t.name === "p_tool"), "a z.object schema loads");
+    });
+
+    it("a setup or a module that never finishes stops startup at the deadline instead of hanging it", async () => {
+        const hung = `export default (ctx) => { globalThis.hungAddTool = () => ctx.addTool({ name: "hung_tool", description: "", parameters: ctx.z.object({}), execute: async () => "" }); return new Promise(() => {}); };`;
+        let started = Date.now();
+        const { loaded, tools } = await load({ "hung.mjs": hung }, false, 200);
+        await assert.rejects(loaded, /^Error: plugin hung\.mjs didn't finish setup within 0\.2 s; start long-running work without awaiting it\.$/);
+        assert.ok(Date.now() - started < 5000, "refused at the deadline");
+        assert.throws(() => (globalThis as any).hungAddTool(), /addTool works only during setup/, "and sealed");
+        assert.ok(!tools.some((t) => t.name === "hung_tool"));
+        started = Date.now();
+        const tla = await load({ "tla.mjs": "await new Promise(() => {});\nexport default () => {};" }, false, 200);
+        await assert.rejects(tla.loaded, /^Error: plugin tla\.mjs didn't finish loading within 0\.2 s/);
+        assert.ok(Date.now() - started < 5000, "refused at the deadline");
+        // A setup that takes a while but finishes inside the deadline loads.
+        const slow = `export default async (ctx) => { await new Promise((r) => setTimeout(r, 50)); ctx.addTool({ name: "slow_tool", description: "", parameters: ctx.z.object({}), execute: async () => "" }); };`;
+        const ok = await load({ "slow.mjs": slow }, false, 2000);
+        await ok.loaded;
+        assert.ok(ok.tools.some((t) => t.name === "slow_tool"));
     });
 
     it("a plugin that throws something other than an Error gets a readable message", async () => {

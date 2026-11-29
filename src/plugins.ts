@@ -246,6 +246,24 @@ function isInside(path: string, parent: string): boolean {
     return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
 }
 
+/** A plugin whose import or setup takes longer stops startup instead of hanging it. */
+export const PLUGIN_SETUP_TIMEOUT_MS = 30_000;
+
+class DeadlineError extends Error {}
+
+/** `promise`, or a DeadlineError after `ms`; the timer is cleared either way. */
+async function withDeadline<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new DeadlineError(`${what} within ${ms / 1000} s; start long-running work without awaiting it.`)), ms);
+    });
+    try {
+        return await Promise.race([promise, deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export interface LoadOptions {
     server: ToolServer;
     toolNames: Set<string>;
@@ -256,6 +274,8 @@ export interface LoadOptions {
     writeFolders: WriteScope;
     /** Local mode: the vault directory, which must not hold the plugin directory or any plugin's code. Unset or empty: none. */
     vaultPath?: string;
+    /** How long a plugin's import and its setup may each take; default PLUGIN_SETUP_TIMEOUT_MS. */
+    setupTimeoutMs?: number;
 }
 
 /**
@@ -339,10 +359,12 @@ export async function loadPlugins(dir: string, policy: PluginPolicy, options: Lo
  */
 export async function loadPlugin(path: string, vault: PluginVault, options: LoadOptions, file = basename(path)): Promise<void> {
     const where = `plugin ${file}`;
+    const timeoutMs = options.setupTimeoutMs ?? PLUGIN_SETUP_TIMEOUT_MS;
     let plugin: unknown;
     try {
-        plugin = (await import(pathToFileURL(path).href)).default;
+        plugin = (await withDeadline(import(pathToFileURL(path).href), timeoutMs, `${where} didn't finish loading`)).default;
     } catch (err) {
+        if (err instanceof DeadlineError) throw err;
         throw new Error(`${where} failed to load: ${describeThrown(err)}`);
     }
     if (typeof plugin !== "function") throw new Error(`${where} has no default export function.`);
@@ -389,8 +411,9 @@ export async function loadPlugin(path: string, vault: PluginVault, options: Load
         },
     });
     try {
-        await (plugin as Plugin)(ctx);
+        await withDeadline(Promise.resolve((plugin as Plugin)(ctx)), timeoutMs, `${where} didn't finish setup`);
     } catch (err) {
+        if (err instanceof DeadlineError) throw err;
         throw new Error(`${where} failed during setup: ${describeThrown(err)}`);
     } finally {
         sealed = true;
