@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- **Memory grew with every MCP session a client never closed.** A streamable-HTTP session lived until the client sent `DELETE`, and kept every response it was sent for stream resumption, so clients that just exit (scripts, cron jobs, crashed agents) grew the heap until the process ran out of memory. Sessions with no authenticated `POST` for `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default 3600, `0` disables) are now closed, and responses kept for resumption share one store capped at 1000 events or 8 MiB. A request on a closed session gets `404 Session not found` and the client must initialize again; a tool call running longer than the timeout is cut. See [MCP sessions](README.md#mcp-sessions).
+
 ## 0.15.0
 
 ### Features
