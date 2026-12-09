@@ -141,6 +141,13 @@ Agent connects → /oauth/authorize → password page → /oauth/approve
 - Periodic cleanup of expired tokens and unused clients
 - Also accepts static `Bearer <MCP_AUTH_TOKEN>` for non-OAuth clients
 
+## MCP sessions (`src/session-lifecycle.ts`)
+
+FastMCP/mcp-proxy keep a streamable-HTTP session until the client sends `DELETE`, each with an unbounded event store. Two bounds:
+
+- `BoundedEventStore` is one capped pool (1000 events / 8 MiB), always on. Each session gets its own view, attached to its transport in FastMCP's `connect` event; the store handed to mcp-proxy keeps nothing, so a failed attachment costs resumption, not memory. Event ids are `<stream>_<random session key>_<session sequence>`; a view replays only ids under its own key that it issued.
+- `SessionReaper` closes sessions whose `initialize` was rejected after a grace period, always, and, only when `MCP_SESSION_IDLE_TIMEOUT_SECONDS` is set (off by default), sessions with no authenticated `POST` for that long (the authenticate hook records activity after success). Opt-in because a client that does not re-initialize after a 404 keeps failing. Legacy `/sse` sessions are exempt from the idle close.
+
 ## Tools (`src/tools.ts`)
 
 10 tools registered via FastMCP:
