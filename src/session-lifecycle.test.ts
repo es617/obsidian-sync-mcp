@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, type ReapableSession } from "./session-lifecycle.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, parseSessionIdleTimeout, type ReapableSession } from "./session-lifecycle.js";
 
 const msg = (id: number, text = "x") => ({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 
@@ -143,6 +143,20 @@ describe("UnboundEventStore and bindSessionEventStore", () => {
         assert.equal(bindSessionEventStore(transport, unbound, view), false, "already bound: not rebound");
         assert.equal(bindSessionEventStore({ _eventStore: unbound }, unbound, view), false, "other shape");
         assert.equal(bindSessionEventStore(undefined, unbound, view), false);
+    });
+});
+
+describe("parseSessionIdleTimeout", () => {
+    it("is off (0) when unset or empty, so no session is closed for being idle unless asked", () => {
+        assert.equal(parseSessionIdleTimeout(undefined), 0);
+        assert.equal(parseSessionIdleTimeout(""), 0);
+        assert.equal(parseSessionIdleTimeout("  "), 0);
+    });
+
+    it("takes a non-negative integer and refuses anything else", () => {
+        assert.equal(parseSessionIdleTimeout("0"), 0);
+        assert.equal(parseSessionIdleTimeout("3600"), 3600);
+        for (const bad of ["-1", "1.5", "abc", "1e400"]) assert.throws(() => parseSessionIdleTimeout(bad), /non-negative integer/, bad);
     });
 });
 

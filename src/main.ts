@@ -19,7 +19,7 @@ import { parsePathNormalization, type PathNormalizationSetting } from "./path-id
 import { declareUtf8Charset } from "./http-charset.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
-import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport } from "./session-lifecycle.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, parseSessionIdleTimeout } from "./session-lifecycle.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -86,16 +86,15 @@ const ATTACHMENT_MAX_BYTES = parsePositiveInt("ATTACHMENT_MAX_BYTES", 20 * 1024 
 // Inline base64 costs ~1 output token per 2.5 bytes; 32 KB is already ~13k tokens.
 const ATTACHMENT_INLINE_MAX_BYTES = parsePositiveInt("ATTACHMENT_INLINE_MAX_BYTES", 32 * 1024);
 const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SECONDS", 600);
-// Sessions with no authenticated POST for this long are closed (see session-lifecycle.ts); 0 keeps them forever.
+// Sessions with no authenticated POST for this long are closed (see session-lifecycle.ts).
+// 0, the default, keeps them until the client sends DELETE.
 const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
-    const raw = process.env.MCP_SESSION_IDLE_TIMEOUT_SECONDS;
-    if (raw === undefined || raw.trim() === "") return 3600;
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 0) {
-        console.error(`MCP_SESSION_IDLE_TIMEOUT_SECONDS must be a non-negative integer, got '${raw}'.`);
+    try {
+        return parseSessionIdleTimeout(process.env.MCP_SESSION_IDLE_TIMEOUT_SECONDS);
+    } catch (err) {
+        console.error((err as Error).message);
         process.exit(1);
     }
-    return n;
 })();
 let ATTACHMENT_EXTENSIONS: Set<string>;
 try {
@@ -649,6 +648,9 @@ server.on("connect", ({ session }) => {
         },
     });
     if (MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0) sessionReaper = reaper;
+    console.log(MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0
+        ? `MCP sessions idle for over ${MCP_SESSION_IDLE_TIMEOUT_SECONDS}s are closed (MCP_SESSION_IDLE_TIMEOUT_SECONDS).`
+        : "MCP sessions are not closed for being idle (MCP_SESSION_IDLE_TIMEOUT_SECONDS is 0 or unset).");
     setInterval(() => { void reaper.sweep(); }, Math.min(Math.max(Math.floor(pendingGraceMs / 2), 1000), 30_000)).unref();
 }
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);

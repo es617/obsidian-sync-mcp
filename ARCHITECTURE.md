@@ -145,8 +145,8 @@ Agent connects → /oauth/authorize → password page → /oauth/approve
 
 FastMCP/mcp-proxy keep a streamable-HTTP session until the client sends `DELETE`, each with an unbounded event store. Two bounds:
 
-- `SessionReaper` closes sessions with no authenticated `POST` for `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (the authenticate hook records activity after success), and sessions whose `initialize` was rejected after a grace period. Legacy `/sse` sessions are exempt.
-- `BoundedEventStore` is one capped pool (1000 events / 8 MiB). Each session gets its own view, attached to its transport in FastMCP's `connect` event; the store handed to mcp-proxy keeps nothing, so a failed attachment costs resumption, not memory.
+- `BoundedEventStore` is one capped pool (1000 events / 8 MiB), always on. Each session gets its own view, attached to its transport in FastMCP's `connect` event; the store handed to mcp-proxy keeps nothing, so a failed attachment costs resumption, not memory.
+- `SessionReaper` closes sessions whose `initialize` was rejected after a grace period, always, and, only when `MCP_SESSION_IDLE_TIMEOUT_SECONDS` is set (off by default), sessions with no authenticated `POST` for that long (the authenticate hook records activity after success). Opt-in because a client that does not re-initialize after a 404 keeps failing. Legacy `/sse` sessions are exempt from the idle close.
 
 ## Tools (`src/tools.ts`)
 

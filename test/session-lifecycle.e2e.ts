@@ -10,9 +10,16 @@
  * response it sent, so the heap grows by the bytes of every response.
  *
  * Scenarios (each prints PASS or FAIL; the run exits 1 on any FAIL):
- *   abandoned  20 abandoned sessions, reaper off: heap after GC grows by less
- *              than 3 MiB (the event store is bounded and shared).
- *   one-session 20 runs in one live session, reaper off: same bound.
+ *   abandoned  20 abandoned sessions, idle timeout at its default (off):
+ *              heap after GC grows by less than 3 MiB (the event store is
+ *              bounded and shared).
+ *   one-session 20 runs in one live session, default timeout: same bound.
+ *   idle-off   default timeout: the server says sessions are not closed for
+ *              being idle; 200 sessions that make one call and exit
+ *              without DELETE stay in memory, at less than
+ *              IDLE_OFF_MAX_KIB each after GC (their responses go to the
+ *              capped store); none is reaped, and the first of them still
+ *              answers 200 at the end.
  *   reaped     MCP_SESSION_IDLE_TIMEOUT_SECONDS=2: a session idle for 5 s
  *              answers 404, a session that keeps calling stays open, and a
  *              new session works.
@@ -64,6 +71,7 @@ function noteBody(i: number, run: number): string {
 
 interface Server { proc: ChildProcess; logs: string; dir: string; url: string; probe: string }
 
+/** `env` is added to this process's environment, minus MCP_SESSION_IDLE_TIMEOUT_SECONDS: a scenario that wants the idle reaper sets it. */
 async function startServer(port: number, env: Record<string, string>): Promise<Server> {
     const dir = await mkdtemp(join(tmpdir(), "session-e2e-"));
     const vaultPath = join(dir, "vault");
@@ -72,10 +80,12 @@ async function startServer(port: number, env: Record<string, string>): Promise<S
     for (let i = 0; i < NOTES; i++) await writeFile(join(vaultPath, "notes", `n${i}.md`), noteBody(i, 0));
     for (let m = 0; m < 10; m++) await writeFile(join(vaultPath, "index", `m${m}.md`), noteBody(m, 0));
     const probe = join(dir, "heap.json");
+    const inherited: Record<string, string | undefined> = { ...process.env };
+    delete inherited.MCP_SESSION_IDLE_TIMEOUT_SECONDS;
     const server: Server = {
         proc: spawn("node", ["--expose-gc", "--import", "./test/heap-probe.mjs", "dist/main.js"], {
             env: {
-                ...process.env, PORT: String(port), HOST: "127.0.0.1", MCP_AUTH_TOKEN: AUTH,
+                ...inherited, PORT: String(port), HOST: "127.0.0.1", MCP_AUTH_TOKEN: AUTH,
                 VAULT_PATH: vaultPath, VAULT_NAME: "SessionVault", DATA_DIR: join(dir, "data"), HEAP_PROBE_FILE: probe, ...env,
             },
             stdio: "pipe",
@@ -182,7 +192,7 @@ function report(name: string, ok: boolean, detail: string): void {
 }
 
 async function growthScenario(name: string, port: number, oneSession: boolean): Promise<void> {
-    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    const server = await startServer(port, {});
     try {
         let shared: Session | undefined;
         const session = async () => {
@@ -201,6 +211,38 @@ async function growthScenario(name: string, port: number, oneSession: boolean): 
         const after = await heapMiB(server);
         const growth = after - before;
         report(name, growth < MAX_GROWTH_MIB, `heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB over ${RUNS} runs (+${growth.toFixed(2)}, limit ${MAX_GROWTH_MIB})`);
+    } finally {
+        await stopServer(server);
+    }
+}
+
+const IDLE_OFF_SESSIONS = 200;
+const IDLE_OFF_MAX_KIB = 40;
+
+async function idleOffScenario(port: number): Promise<void> {
+    const server = await startServer(port, {});
+    try {
+        const banner = /MCP sessions are not closed for being idle/.test(server.logs);
+        const first = new Session(server.url);
+        await first.init();
+        await first.call("read_note", { path: "notes/n0.md" });
+        // A client that makes one call and exits without DELETE.
+        const oneCall = async (i: number) => {
+            const s = new Session(server.url);
+            await s.init();
+            await s.call("read_note", { path: `notes/n${i % NOTES}.md` });
+        };
+        // Warm-up: JIT, caches, and the bounded store filling to its cap.
+        for (let i = 0; i < 1100; i++) await first.call("read_note", { path: `notes/n${i % NOTES}.md` });
+        for (let i = 0; i < 20; i++) await oneCall(i);
+        const before = await heapMiB(server);
+        for (let i = 0; i < IDLE_OFF_SESSIONS; i++) await oneCall(i);
+        const after = await heapMiB(server);
+        const perSessionKiB = ((after - before) * 1024) / IDLE_OFF_SESSIONS;
+        const firstStatus = (await first.callRaw("read_note", { path: "notes/n1.md" })).status;
+        const reaped = /Closed \d+ MCP sessions? idle/.test(server.logs);
+        const ok = banner && !reaped && firstStatus === 200 && perSessionKiB < IDLE_OFF_MAX_KIB;
+        report("idle-off", ok, `default timeout: startup says sessions are not closed for being idle: ${banner}; ${IDLE_OFF_SESSIONS} one-call sessions left open: heap after GC ${before.toFixed(1)} -> ${after.toFixed(1)} MiB (${perSessionKiB.toFixed(1)} KiB per session, limit ${IDLE_OFF_MAX_KIB}); idle-reap log line: ${reaped} (want false); first session afterwards: HTTP ${firstStatus} (want 200)`);
     } finally {
         await stopServer(server);
     }
@@ -253,7 +295,7 @@ async function openGetStream(s: Session, url: string, lastEventId?: string): Pro
 }
 
 async function resumeScenario(port: number): Promise<void> {
-    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    const server = await startServer(port, {});
     try {
         const s = new Session(server.url, "2025-11-25");
         await s.init();
@@ -337,7 +379,7 @@ async function initWithLiveGet(s: Session, url: string): Promise<string | undefi
 }
 
 async function isolationScenario(port: number): Promise<void> {
-    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    const server = await startServer(port, {});
     try {
         const b = new Session(server.url);
         const last = await initWithLiveGet(b, server.url);
@@ -360,7 +402,7 @@ async function isolationScenario(port: number): Promise<void> {
 }
 
 async function regetsScenario(port: number): Promise<void> {
-    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    const server = await startServer(port, {});
     try {
         const b = new Session(server.url);
         const last = await initWithLiveGet(b, server.url);
@@ -426,7 +468,7 @@ async function unauthTouchScenario(port: number): Promise<void> {
 
 async function junkStreamScenario(port: number): Promise<void> {
     const N = 2000;
-    const server = await startServer(port, { MCP_SESSION_IDLE_TIMEOUT_SECONDS: "0" });
+    const server = await startServer(port, {});
     try {
         const s = new Session(server.url);
         await s.init();
@@ -501,6 +543,7 @@ await regetsScenario(9906);
 await unauthTouchScenario(9907);
 await rejectedInitScenario(9908);
 await resumeScenario(9904);
+await idleOffScenario(9911);
 await growthScenario("abandoned", 9901, false);
 await growthScenario("one-session", 9902, true);
 await reapScenario(9903);

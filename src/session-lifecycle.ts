@@ -17,12 +17,14 @@
 //   gives every session's standalone GET stream the same id, "_GET_stream",
 //   so a stream id alone does not say whose event it is. Event ids carry the
 //   session's view key and their stream, so an evicted id still resolves.
-// - SessionReaper: closes sessions that sent no request for `idleMs`, and
-//   sessions that never got an id (an initialize the transport rejected,
-//   e.g. HTTP 406) after `pendingGraceMs`. Closing runs the transport's
-//   onclose, which removes an initialized session from mcp-proxy's table and
-//   from FastMCP's list; a request on a reaped session gets 404 "Session not
-//   found", which the spec tells clients to answer by re-initializing.
+// - SessionReaper: closes sessions that sent no request for `idleMs` (off
+//   unless MCP_SESSION_IDLE_TIMEOUT_SECONDS is set), and sessions that never
+//   got an id (an initialize the transport rejected, e.g. HTTP 406) after
+//   `pendingGraceMs`, also when the idle timeout is off. Closing runs the
+//   transport's onclose, which removes an initialized session from
+//   mcp-proxy's table and from FastMCP's list; a request on a reaped session
+//   gets 404 "Session not found". The spec tells clients to answer that by
+//   re-initializing, but not every client does (see parseSessionIdleTimeout).
 //
 // Known limits (also in the README, "MCP sessions"):
 // - Idle means "no authenticated POST": mcp-proxy does not authenticate GETs,
@@ -227,6 +229,20 @@ export function bindSessionEventStore(transport: unknown, unbound: EventStoreLik
 export function isStreamableHttpTransport(transport: unknown): boolean {
     const inner = (transport as { _webStandardTransport?: unknown } | undefined)?._webStandardTransport;
     return typeof inner === "object" && inner !== null;
+}
+
+/**
+ * MCP_SESSION_IDLE_TIMEOUT_SECONDS: unset or empty is 0, which closes no
+ * session for being idle. Opt-in because a client that does not
+ * re-initialize after a 404 fails every call on a reaped session until it
+ * rebuilds its transport; the bounded event store caps memory either way.
+ * Throws on anything but a non-negative integer.
+ */
+export function parseSessionIdleTimeout(raw: string | undefined): number {
+    if (raw === undefined || raw.trim() === "") return 0;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0) throw new Error(`MCP_SESSION_IDLE_TIMEOUT_SECONDS must be a non-negative integer, got '${raw}'.`);
+    return n;
 }
 
 export interface ReapableSession {
