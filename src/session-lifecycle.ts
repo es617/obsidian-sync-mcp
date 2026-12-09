@@ -15,8 +15,10 @@
 //   session connects (bindSessionEventStore). Resumption (Last-Event-ID)
 //   replays only events the same session stored on the same stream: the SDK
 //   gives every session's standalone GET stream the same id, "_GET_stream",
-//   so a stream id alone does not say whose event it is. Event ids carry the
-//   session's view key and their stream, so an evicted id still resolves.
+//   so a stream id alone does not say whose event it is. Event ids carry
+//   their stream, a random per-session key and a per-session sequence, so an
+//   evicted id still resolves and no id says anything about another
+//   session (its key, or how much it was sent).
 // - SessionReaper: closes sessions that sent no request for `idleMs` (off
 //   unless MCP_SESSION_IDLE_TIMEOUT_SECONDS is set), and sessions that never
 //   got an id (an initialize the transport rejected, e.g. HTTP 406) after
@@ -36,11 +38,13 @@
 // - A resumed standalone GET stream replays what the session missed but does
 //   not receive later server-initiated messages; see BoundedEventStore.replay.
 
+import { randomBytes } from "node:crypto";
+
 type JsonRpcMessage = Record<string, unknown>;
 
 const SEQ_WIDTH = 10;
-const KEY_WIDTH = 8;
-const EVENT_ID = /^(.*)_([0-9a-z]{8})_([0-9a-z]{10})$/;
+const KEY_BYTES = 16;
+const EVENT_ID = /^(.*)_([0-9a-f]{32})_([0-9a-z]{10})$/;
 /** The SDK's id for every session's standalone (GET) SSE stream. */
 const STANDALONE_STREAM = "_GET_stream";
 
@@ -73,8 +77,6 @@ export class BoundedEventStore {
     // Map iteration order is insertion order: the first key is the oldest event.
     private readonly events = new Map<string, StoredEvent>();
     private totalBytes = 0;
-    private seq = 0;
-    private views = 0;
     private readonly maxEvents: number;
     private readonly maxBytes: number;
 
@@ -97,17 +99,19 @@ export class BoundedEventStore {
      * nothing; its events age out with everyone else's.
      */
     forSession(): EventStoreLike {
-        // A counter, not a random key: two sessions can never share one. It
-        // need not be secret, because a view only ever replays its own key.
-        const owner = (++this.views).toString(36).padStart(KEY_WIDTH, "0");
+        // A random key (128 bits) and a sequence of the session's own, so an
+        // event id cannot be used to guess another session's ids or to count
+        // its traffic. Isolation does not rest on the key being secret: a
+        // view only ever replays events stored under its own key.
+        const owner = randomBytes(KEY_BYTES).toString("hex");
+        let issued = 0;
         return {
-            storeEvent: async (streamId, message) => this.store(owner, streamId, message),
-            replayEventsAfter: async (lastEventId, { send }) => this.replay(owner, lastEventId, send),
+            storeEvent: async (streamId, message) => this.store(owner, ++issued, streamId, message),
+            replayEventsAfter: async (lastEventId, { send }) => this.replay(owner, issued, lastEventId, send),
         };
     }
 
-    private store(owner: string, streamId: string, message: JsonRpcMessage): string {
-        const seq = ++this.seq;
+    private store(owner: string, seq: number, streamId: string, message: JsonRpcMessage): string {
         const eventId = `${streamId}_${owner}_${seq.toString(36).padStart(SEQ_WIDTH, "0")}`;
         // UTF-8 bytes of the serialized message: what it costs as text on the wire.
         const bytes = Buffer.byteLength(JSON.stringify(message), "utf8");
@@ -124,25 +128,29 @@ export class BoundedEventStore {
         return eventId;
     }
 
-    /** Owner, stream and sequence of an id this store issued, stored or evicted; undefined for anything else. */
-    private parse(eventId: string): { owner: string; streamId: string; seq: number } | undefined {
+    /**
+     * Stream and sequence of an id this session's view issued, stored or
+     * evicted; undefined for anything else, including another session's id.
+     */
+    private parse(owner: string, issued: number, eventId: string): { streamId: string; seq: number } | undefined {
         const stored = this.events.get(eventId);
-        if (stored) return stored;
+        if (stored) return stored.owner === owner ? stored : undefined;
         const m = EVENT_ID.exec(eventId);
-        if (!m) return undefined;
+        if (!m || m[2] !== owner) return undefined;
         const seq = parseInt(m[3], 36);
-        // Not issued by this process (e.g. from before a restart): unknown.
-        if (seq < 1 || seq > this.seq) return undefined;
-        return { owner: m[2], streamId: m[1], seq };
+        // Not issued by this view (e.g. from before a restart): unknown.
+        if (seq < 1 || seq > issued) return undefined;
+        return { streamId: m[1], seq };
     }
 
-    private async replay(owner: string, lastEventId: string, send: (eventId: string, message: JsonRpcMessage) => Promise<void>): Promise<string> {
-        const last = this.parse(lastEventId);
+    private async replay(owner: string, issued: number, lastEventId: string, send: (eventId: string, message: JsonRpcMessage) => Promise<void>): Promise<string> {
+        const last = this.parse(owner, issued, lastEventId);
         // Another session's id is treated like an unknown one: nothing replayed.
-        if (!last || last.owner !== owner) return "";
-        // Sequence numbers are global and eviction is oldest-first, so the
-        // stored events of this session and stream with a higher sequence are
-        // exactly the ones after lastEventId that are still available.
+        if (!last) return "";
+        // A session's sequence follows the order it stored its events in, and
+        // eviction is oldest-first, so the stored events of this session and
+        // stream with a higher sequence are exactly the ones after
+        // lastEventId that are still available.
         const pending: Array<[string, JsonRpcMessage]> = [];
         // Whether this session really has the stream: some event of it is
         // still stored. The id's stream part is client text; see the return.

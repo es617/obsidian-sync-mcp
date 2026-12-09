@@ -118,6 +118,43 @@ describe("BoundedEventStore", () => {
         assert.equal(await view.replayEventsAfter(real, { send: async () => {} }), "3f0c2a4e-1111-4222-8333-444455556666", "positive control: its own stored stream");
     });
 
+    it("keys event ids per session at random: no id predicts another session's, and a foreign or guessed key replays nothing", async () => {
+        const pool = new BoundedEventStore({ maxEvents: 100, maxBytes: 1 << 20 });
+        const a = pool.forSession();
+        const b = pool.forSession();
+        const parts = (id: string) => /^(.*)_([^_]+)_([^_]+)$/.exec(id)!.slice(1);
+        const a1 = await a.storeEvent("_GET_stream", msg(1, "a-first"));
+        const b1 = await b.storeEvent("_GET_stream", msg(10, "b-private"));
+        for (let i = 0; i < 4; i++) await b.storeEvent("_GET_stream", msg(11 + i, "b-private"));
+        const a2 = await a.storeEvent("_GET_stream", msg(2, "a-second"));
+        const [, keyA, seqA2] = parts(a2);
+        const [, keyB] = parts(b1);
+        assert.match(keyA, /^[0-9a-f]{32}$/, "128 random bits");
+        assert.notEqual(keyA, keyB);
+        // What a counter key would make of A's: the next session's key.
+        const neighbour = (parseInt(keyA.slice(-8), 36) + 1).toString(36).padStart(8, "0");
+        assert.notEqual(keyB.slice(-8), neighbour, "B's key is not A's plus one");
+        assert.equal(seqA2, "0000000002", "A's second event is its #2, whatever B stored in between");
+
+        const replayed = async (view: typeof a, id: string) => {
+            const got: string[] = [];
+            await view.replayEventsAfter(id, { send: async (_id, m) => { got.push(JSON.stringify(m)); } });
+            return got;
+        };
+        assert.equal((await replayed(a, a1)).length, 1, "positive control: A resumes its own stream");
+        assert.equal((await replayed(b, b1)).length, 4, "positive control: B resumes its own stream");
+        const attempts: Array<[string, typeof a, string]> = [
+            ["A, with B's key", a, `_GET_stream_${keyB}_0000000001`],
+            ["B, with A's key", b, `_GET_stream_${keyA}_0000000001`],
+        ];
+        // Counter-style keys (the first sessions' keys under a counter, and
+        // A's "neighbour") and the extremes of the key space.
+        for (const k of ["00000001", "00000002", neighbour, "0".repeat(32), "f".repeat(32)]) {
+            attempts.push([`A, guessing ${k}`, a, `_GET_stream_${k}_0000000001`], [`B, guessing ${k}`, b, `_GET_stream_${k}_0000000001`]);
+        }
+        for (const [what, view, id] of attempts) assert.deepEqual(await replayed(view, id), [], what);
+    });
+
     it("has no getStreamIdForEventId, so the SDK skips its never-cleared 409 conflict check", () => {
         const view = new BoundedEventStore({ maxEvents: 10, maxBytes: 1 << 20 }).forSession();
         assert.equal("getStreamIdForEventId" in view, false);

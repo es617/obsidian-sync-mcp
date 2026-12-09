@@ -474,7 +474,7 @@ async function junkStreamScenario(port: number): Promise<void> {
         await s.init();
         // Any event id of its own gives the session's key and an issued sequence.
         const own = /^id: (.+)$/m.exec((await s.post({ jsonrpc: "2.0", id: 1, method: "tools/list" })).text)?.[1] ?? "";
-        const key = /_([0-9a-z]{8})_[0-9a-z]{10}$/.exec(own)?.[1];
+        const key = /_([0-9a-f]{32})_[0-9a-z]{10}$/.exec(own)?.[1];
         if (!key) { report("junkstream", false, `no own event id in the tools/list response (${own || "none"})`); return; }
         await sleep(500);
         const before = await heapMiB(server);
