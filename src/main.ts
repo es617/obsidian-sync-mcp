@@ -19,6 +19,7 @@ import { parsePathNormalization, type PathNormalizationSetting } from "./path-id
 import { declareUtf8Charset } from "./http-charset.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, parseSessionIdleTimeout } from "./session-lifecycle.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -85,6 +86,16 @@ const ATTACHMENT_MAX_BYTES = parsePositiveInt("ATTACHMENT_MAX_BYTES", 20 * 1024 
 // Inline base64 costs ~1 output token per 2.5 bytes; 32 KB is already ~13k tokens.
 const ATTACHMENT_INLINE_MAX_BYTES = parsePositiveInt("ATTACHMENT_INLINE_MAX_BYTES", 32 * 1024);
 const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SECONDS", 600);
+// Sessions with no authenticated POST for this long are closed (see session-lifecycle.ts).
+// 0, the default, keeps them until the client sends DELETE.
+const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
+    try {
+        return parseSessionIdleTimeout(process.env.MCP_SESSION_IDLE_TIMEOUT_SECONDS);
+    } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+    }
+})();
 let ATTACHMENT_EXTENSIONS: Set<string>;
 try {
     ATTACHMENT_EXTENSIONS = parseAttachmentExtensions(process.env.ATTACHMENT_EXTENSIONS);
@@ -438,6 +449,20 @@ const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
     instructions: MCP_EXTRA_INSTRUCTIONS ? `${BASE_INSTRUCTIONS}\n\n${MCP_EXTRA_INSTRUCTIONS}` : BASE_INSTRUCTIONS,
 };
 
+// Session lifecycle (see session-lifecycle.ts). The authenticate hooks below run
+// on every POST to the MCP endpoint and, once the request is authenticated,
+// stamp the session's last activity.
+let sessionReaper: SessionReaper | undefined;
+// One capped pool for all sessions instead of mcp-proxy's unbounded store per
+// session; each session gets its own view of it at connect (see server.on("connect")).
+const eventPool = new BoundedEventStore({ maxEvents: 1000, maxBytes: 8 * 1024 * 1024 });
+let unboundStoreWarned = false;
+const unboundEventStore = new UnboundEventStore(() => {
+    if (unboundStoreWarned) return;
+    unboundStoreWarned = true;
+    console.warn("WARNING: an MCP session is using the unbound event store: stream resumption (Last-Event-ID) is disabled for it. The SDK transport no longer has the shape bindSessionEventStore expects.");
+});
+
 // Auth
 import type { AuthHandle } from "./auth.js";
 let auth: AuthHandle | null = null;
@@ -448,10 +473,12 @@ if (AUTH_TOKEN) {
         // Accept static Bearer token (for curl, MCP Inspector, custom agents)
         const expected = `Bearer ${AUTH_TOKEN}`;
         if (header && safeEqual(header, expected)) {
+            sessionReaper?.touch(req.headers["mcp-session-id"]);
             return { authenticated: true };
         }
         // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile)
         if (auth?.validateToken(header)) {
+            sessionReaper?.touch(req.headers["mcp-session-id"]);
             return { authenticated: true };
         }
         // RFC 9728: point clients at the metadata for this endpoint, whose
@@ -480,6 +507,7 @@ if (AUTH_TOKEN) {
         if (!isOriginAllowed(req.headers["origin"], allowedHosts)) {
             throw new Response("Forbidden: cross-origin request rejected", { status: 403 });
         }
+        sessionReaper?.touch(req.headers["mcp-session-id"]);
         return { authenticated: true };
     };
     console.log(`Auth disabled — accepting only local Host/Origin headers: ${[...allowedHosts].join(", ")}. Set MCP_ALLOWED_HOSTS to add hosts, or MCP_AUTH_TOKEN for authenticated remote access.`);
@@ -581,6 +609,48 @@ setInterval(async () => {
 declareUtf8Charset();
 server.start({
     transportType: "httpStream",
-    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0" },
+    httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0", eventStore: unboundEventStore },
 });
+// mcp-proxy fires this after attaching the transport and before handling the
+// session's first request, so the view is in place before anything is stored.
+server.on("connect", ({ session }) => {
+    bindSessionEventStore(session.server.transport, unboundEventStore, eventPool.forSession());
+});
+{
+    // Idle sessions are closed only when the timeout is set; sessions whose
+    // initialize the transport rejected (no id, never in mcp-proxy's table,
+    // so no client can ever DELETE them) are closed in either case.
+    const idleMs = MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0 ? MCP_SESSION_IDLE_TIMEOUT_SECONDS * 1000 : Infinity;
+    const pendingGraceMs = Math.min(idleMs, 60_000);
+    const sessionsWord = (n: number) => `MCP session${n === 1 ? "" : "s"}`;
+    const reaper = new SessionReaper({
+        idleMs,
+        pendingGraceMs,
+        // FastMCPSession.sessionId can be unset when connect() ran before the
+        // transport assigned the id; the transport has it once initialize succeeded.
+        sessions: () => server.sessions.map((s) => ({
+            ref: s,
+            sessionId: s.sessionId ?? (s.server.transport as { sessionId?: string } | undefined)?.sessionId,
+            // Legacy /sse: its POSTs never reach authenticate (no touch), and
+            // it closes with its GET response. See isStreamableHttpTransport.
+            idleExempt: !isStreamableHttpTransport(s.server.transport),
+            close: async () => {
+                await s.close();
+                // An initialized session leaves FastMCP's list through
+                // mcp-proxy's onclose; one without an id never reaches it.
+                const i = server.sessions.indexOf(s);
+                if (i !== -1) server.sessions.splice(i, 1);
+            },
+        })),
+        onReap: ({ idle, uninitialized }) => {
+            if (idle > 0) console.log(`Closed ${idle} ${sessionsWord(idle)} idle for over ${MCP_SESSION_IDLE_TIMEOUT_SECONDS}s (${server.sessions.length} open).`);
+            if (uninitialized > 0) console.log(`Closed ${uninitialized} ${sessionsWord(uninitialized)} whose initialize was rejected (${server.sessions.length} open).`);
+        },
+    });
+    if (MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0) sessionReaper = reaper;
+    console.log(MCP_SESSION_IDLE_TIMEOUT_SECONDS > 0
+        ? `MCP sessions idle for over ${MCP_SESSION_IDLE_TIMEOUT_SECONDS}s are closed (MCP_SESSION_IDLE_TIMEOUT_SECONDS).`
+        : "MCP sessions are not closed for being idle (MCP_SESSION_IDLE_TIMEOUT_SECONDS is 0 or unset).");
+    setInterval(() => { void reaper.sweep(); }, Math.min(Math.max(Math.floor(pendingGraceMs / 2), 1000), 30_000)).unref();
+}
 console.log(`obsidian-sync-mcp v${process.env.npm_package_version ?? "unknown"} listening on port ${PORT}`);

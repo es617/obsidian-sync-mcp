@@ -353,6 +353,7 @@ Without `MCP_AUTH_TOKEN`, the server runs without authentication — suitable fo
 | `LOG_LEVEL` | Optional | — | Set to `debug` for verbose logging (library logs, change feed, index sync) |
 | `DISPLAY_TIMEZONE` | Optional | server's zone | IANA time zone for the human-readable half of the server time in `search_notes` status lines (UTC is always printed beside it), e.g. `Europe/Berlin`. An invalid zone falls back to UTC with a warning at startup |
 | `MCP_REFRESH_DAYS` | Optional | `14` | Days before auth session expires |
+| `MCP_SESSION_IDLE_TIMEOUT_SECONDS` | Optional | `0` (off) | Close an MCP session that has sent no authenticated `POST` for this many seconds; a later request on it gets `404 Session not found` and the client must initialize again, which not every client does. `0` keeps sessions until the client sends `DELETE`. If you set it, keep it above your longest tool call. See [MCP sessions](#mcp-sessions) |
 | `READ_ONLY` | Optional | `false` | Set to `true` to disable all write tools (`write_note`, `edit_note`, `delete_note`, `move_note`). Only read tools are exposed via MCP (plugin tools stay listed, but their writes are refused), and the vault backend rejects writes as well. Useful when sharing the server with multiple AI clients and write access should be opt-in. This protects the vault from MCP clients; it is not a database-level guarantee. To make CouchDB itself refuse writes, use CouchDB-side controls, such as a `validate_doc_update` function that rejects the server's CouchDB user. |
 | `PLUGINS` | Optional | — | Plugins to load: a comma-separated list of names, or `all` (risky: anything put in the directory runs). Unset or empty: none. See [Plugins](#plugins-opt-in). |
 | `PLUGIN_DIR` | Optional | `DATA_DIR/plugins` | Directory the plugins are loaded from; must be outside `VAULT_PATH`. Required for plugins when `DATA_DIR`, `HOME` and `USERPROFILE` are all unset or empty. In Docker, mount the plugins read-only and set this (see [Plugins](#plugins-opt-in)). |
@@ -366,6 +367,19 @@ Without `MCP_AUTH_TOKEN`, the server runs without authentication — suitable fo
 | `MCP_INSTRUCTIONS_FILE` | Optional | — | Path to a file (e.g. markdown) whose contents are appended to the MCP `instructions`. Easier than `MCP_INSTRUCTIONS` for multi-line conventions. If both are set, the file wins and `MCP_INSTRUCTIONS` is ignored (with a startup warning). Missing/unreadable file or files larger than 32 KB are fatal startup errors. **Store this file somewhere only the service user can write (e.g. `chmod 600`)** — its contents land in every MCP session's system prompt, so write access to it = prompt-injection access to every client. |
 
 Set `VAULT_PATH` for filesystem mode or `COUCHDB_URL` for CouchDB mode.
+
+### MCP sessions
+
+A streamable-HTTP session (`/mcp`) normally ends only when its client sends `DELETE`. Clients that just exit, such as a script run by cron or an agent that crashed, would leave their session, and every response it was sent, in memory for the life of the process. Two bounds keep that in check:
+
+- **Responses kept for stream resumption** (`Last-Event-ID`) share one store, capped at 1000 events or 8 MiB (UTF-8) across all sessions, oldest dropped first. A session can only resume its own streams. Event ids carry a random per-session key and a per-session counter, so one session's ids tell nothing about another's. A resumed standalone `GET` stream gets the messages its session missed; messages sent after that are stored for the next reconnect, not written to it.
+- **Idle sessions can be closed** by setting `MCP_SESSION_IDLE_TIMEOUT_SECONDS`; it is off by default. With it off, a session that is never deleted stays open, without its responses (those live in the capped store), at about 27 KiB of heap each in our measurement. A server that sees many such clients, for example a script that runs every few minutes, should set it. A request on a closed session gets `404 Session not found`. The spec tells clients to initialize again, but not every client does: some fail every later call until the application rebuilds its transport, so check your clients before turning it on. Activity means an authenticated `POST`. An open `GET` stream does not count, because `GET` requests don't go through authentication. A tool call still running when its session is closed is cut; nothing tracks requests in flight.
+
+Also:
+
+- A session whose `initialize` the server rejected (for example HTTP 406, when `Accept` lacks `text/event-stream`) has no id, so no client can delete it. It is closed after 60 seconds, or after the idle timeout if that is shorter, also when the timeout is off.
+- Legacy `/sse` sessions are never closed for being idle: their `POST /messages` requests don't go through authentication, so they would look idle while busy. They end when their `GET` stream closes.
+- Two of these rely on internals of mcp-proxy and the MCP SDK. Each session's store is attached by replacing the SDK transport's private `_webStandardTransport._eventStore` when FastMCP emits `connect`. If a dependency update changes that shape, the server logs a warning once and that session stores and resumes nothing (no memory growth, and never another session's messages); the same check is what tells an `/mcp` session from an `/sse` one. Removing a rejected session relies on FastMCP's `sessions` getter returning its live list. `npm run test:session-lifecycle` catches a change in either.
 
 ---
 
@@ -430,6 +444,7 @@ npm test              # unit tests
 npm run test:e2e      # integration tests
 npm run test:couchdb  # CouchDB harness (needs a throwaway CouchDB on localhost:5985)
 npm run test:smoke    # full smoke test: built server over MCP against CouchDB, all vault configurations
+npm run test:session-lifecycle  # session memory bounds against the built server (local mode, no CouchDB)
 ```
 
 The CouchDB tests drop and recreate their own databases, so never point them at a real vault. Start a throwaway CouchDB with `docker run -d -p 5985:5984 -e COUCHDB_USER=admin -e COUCHDB_PASSWORD=test couchdb:3`. Set `TEST_PATH_NORMALIZATION=legacy` to run the harness on legacy path identity.
