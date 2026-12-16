@@ -210,6 +210,42 @@ describe("E2E: BASE_URL with a trailing slash (#75)", () => {
     });
 });
 
+describe("E2E: keep-alive on idle event streams (#84)", () => {
+    it("writes `: keepalive` on an idle GET /mcp stream", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", MCP_SSE_KEEPALIVE_SECONDS: "1" });
+        const controller = new AbortController();
+        try {
+            const headers = { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": `Bearer ${AUTH}` };
+            const init = await fetch(BASE, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1.0" } } }),
+            });
+            const sessionId = init.headers.get("mcp-session-id")!;
+            await init.text();
+            const session = { ...headers, "mcp-session-id": sessionId, "mcp-protocol-version": "2025-06-18" };
+            await (await fetch(BASE, { method: "POST", headers: session, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) })).text();
+            const stream = await fetch(BASE, { headers: { ...session, "Accept": "text/event-stream" }, signal: controller.signal });
+            assert.equal(stream.status, 200);
+            const reader = stream.body!.getReader();
+            const decoder = new TextDecoder();
+            let received = "";
+            const deadline = Date.now() + 3500;
+            while (Date.now() < deadline && (received.match(/: keepalive\n\n/g) ?? []).length < 2) {
+                const next = await Promise.race([reader.read(), new Promise<null>((r) => setTimeout(() => r(null), deadline - Date.now()))]);
+                if (!next || next.done) break;
+                received += decoder.decode(next.value, { stream: true });
+            }
+            assert.ok((received.match(/: keepalive\n\n/g) ?? []).length >= 2, JSON.stringify(received));
+        } finally {
+            controller.abort();
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
 describe("E2E: search_notes", () => {
     it("opens with the index status line and returns a hit with a snippet, never the body", async () => {
         const text = await callTool("search_notes", { terms: ["hello"] });

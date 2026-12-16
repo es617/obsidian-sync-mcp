@@ -17,6 +17,7 @@ import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
+import { keepSseStreamsAlive, parseSseKeepAlive } from "./sse-keepalive.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
 import { BoundedEventStore, SessionReaper, UnboundEventStore, bindSessionEventStore, isStreamableHttpTransport, parseSessionIdleTimeout } from "./session-lifecycle.js";
@@ -91,6 +92,15 @@ const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SE
 const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
     try {
         return parseSessionIdleTimeout(process.env.MCP_SESSION_IDLE_TIMEOUT_SECONDS);
+    } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+    }
+})();
+// Idle event streams get a `: keepalive` comment this often (see sse-keepalive.ts); 0 turns it off.
+const MCP_SSE_KEEPALIVE_SECONDS = (() => {
+    try {
+        return parseSseKeepAlive(process.env.MCP_SSE_KEEPALIVE_SECONDS);
     } catch (err) {
         console.error((err as Error).message);
         process.exit(1);
@@ -607,6 +617,8 @@ setInterval(async () => {
 // --- Start server ---
 // MCP responses declare charset=utf-8 (#16); see http-charset.ts for why it's done here.
 declareUtf8Charset();
+// Idle event streams get keep-alive comments (#84); see sse-keepalive.ts for why it's done here.
+keepSseStreamsAlive(MCP_SSE_KEEPALIVE_SECONDS * 1000);
 server.start({
     transportType: "httpStream",
     httpStream: { port: PORT, endpoint: MCP_ENDPOINT, host: process.env.HOST ?? "0.0.0.0", eventStore: unboundEventStore },
