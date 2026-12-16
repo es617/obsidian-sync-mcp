@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.15.1
 
 ### Fixes
-- Idle event streams now get a `: keepalive` comment every 15 s (`MCP_SSE_KEEPALIVE_SECONDS`), so clients with an idle-read timeout, such as Claude Code, no longer drop and reopen the `GET /mcp` stream every few minutes (#84).
-- **Memory grew with every MCP session a client never closed.** A streamable-HTTP session lived until the client sent `DELETE`, and kept every response it was sent for stream resumption, so clients that just exit (scripts, cron jobs, crashed agents) grew the heap until the process ran out of memory. Responses kept for resumption now share one store capped at 1000 events or 8 MiB, so a session left open costs about 27 KiB instead of everything it was sent. Optionally, `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (default `0`, off) closes sessions with no authenticated `POST` for that long; a request on a closed session then gets `404 Session not found` and the client must initialize again, and a tool call running longer than the timeout is cut. Sessions whose `initialize` was rejected (no id, so nobody can delete them) are closed after 60 s either way. See [MCP sessions](README.md#mcp-sessions).
+- **Memory no longer grows with MCP sessions a client never closes.** Stored responses for stream resumption are capped at 8 MB across all sessions, and broken half-open sessions are cleaned up. Idle sessions can also be closed with `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (off by default). Thanks @Nerodacles.
+- **Idle event streams get a `: keepalive` every 15 s** (`MCP_SSE_KEEPALIVE_SECONDS`, `0` = off), so clients such as Claude Code no longer drop and reopen the `GET /mcp` stream every few minutes (#84).
+- Dependency updates, including `cross-spawn` 7.1.2 for GHSA-ghv9-86vm-4v8m.
 
 ## 0.15.0
 
