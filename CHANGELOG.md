@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- **A create no longer replaces a file another writer saved a moment earlier (CouchDB mode).** Creating a note or attachment (`overwrite: false`, a `create`-mode write, a move onto a new path) now asks CouchDB to store it only if nothing is there, so the refusal holds against Obsidian and other server instances on the same database, not only within one server. Before, both writers could report success and the first file was lost (#88). Thanks @sall.
+
 ## 0.15.1
 
 ### Fixes

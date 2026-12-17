@@ -13,7 +13,7 @@
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { MAX_GROUP, Vault } from "../src/vault.js";
-import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError } from "../src/vault-backend.js";
+import { AttachmentExistsError, NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError } from "../src/vault-backend.js";
 import { LiveSyncError } from "../lib/livesync-commonlib/src/common/LSError.ts";
 import { guardedVault, PluginWriteError } from "../src/plugins.js";
 import { editNoteChecked } from "../src/tools.js";
@@ -23,7 +23,8 @@ import { SearchIndex } from "../src/search.js";
 // that name, so load it at run time instead.
 const { describe, it } = createRequire(import.meta.url)("node:test") as typeof import("node:test");
 
-type Doc = { path: string; data: string[]; ctime: number; mtime: number; size: number; _rev: string };
+/** `deleted` is LiveSync's soft delete: the document stays, marked deleted, as Obsidian leaves it. */
+type Doc = { path: string; data: string[]; ctime: number; mtime: number; size: number; _rev: string; deleted?: boolean };
 
 /**
  * What happens just before a revision-checked put lands: another writer gets
@@ -53,6 +54,11 @@ function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "fa
     const calls: string[] = [];
     /** Consumed one per revision-checked put, in order. */
     const beforePut: BeforePut[] = [];
+    /**
+     * Run one per create-only put, in order, just before it lands: another
+     * writer (Obsidian, another instance) acting after the existence check.
+     */
+    const beforeCreate: Array<() => void> = [];
     const tick = () => new Promise((r) => setTimeout(r, 1));
     const id = (p: string) => (caseSensitive ? p : p.toLowerCase());
     let generation = 0;
@@ -63,7 +69,7 @@ function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "fa
             calls.push(`get ${p}${metaOnly ? " meta" : ""}`);
             await tick();
             const d = docs.get(id(p));
-            return d ? { ...d } : false;
+            return d && !d.deleted ? { ...d } : false;
         },
         put: async (p: string, blob: Blob, info: { ctime: number; mtime: number; size: number }) => {
             calls.push(`put ${p}`);
@@ -78,10 +84,31 @@ function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "fa
             return docs.delete(id(p));
         },
         liveSyncLocalDB: {
+            // Like PouchDB's get by id: a missing document throws a 404.
+            getRaw: async (docId: string) => {
+                calls.push(`get raw ${docId}`);
+                await tick();
+                const d = docs.get(docId);
+                if (!d) throw Object.assign(new Error("missing"), { status: 404 });
+                return { _id: docId, ...d };
+            },
             // Like CouchDB: stored only if the note is still at baseRevision, otherwise false (a 409).
             putDBEntryWithLiveBaseRevision: async (doc: { _id: string; path: string; data: Blob; ctime: number; mtime: number; size: number }, baseRevision: string) => {
-                calls.push(`put@rev ${doc.path}`);
                 const text = await doc.data.text();
+                if (baseRevision === undefined || docs.get(doc._id)?.deleted) {
+                    // A create: like CouchDB, a put with no _rev is refused (409,
+                    // false) once any document exists, and one onto a deleted
+                    // document must name its current revision.
+                    calls.push(`put+new ${doc.path}`);
+                    await tick();
+                    beforeCreate.shift()?.();
+                    const now = docs.get(doc._id);
+                    if (baseRevision === undefined ? now : !now || now._rev !== baseRevision) return false;
+                    const rev = nextRev(now?._rev);
+                    docs.set(doc._id, { path: doc.path, data: [text], ctime: doc.ctime, mtime: doc.mtime, size: doc.size, _rev: rev });
+                    return { ok: true, id: doc._id, rev };
+                }
+                calls.push(`put@rev ${doc.path}`);
                 await tick();
                 const event = beforePut.shift();
                 const current = docs.get(doc._id);
@@ -116,7 +143,11 @@ function stubVault({ caseSensitive = false, maxBytes = Infinity, oversized = "fa
     const seed = (p: string, text: string, ctime = 1) => docs.set(id(p), { path: p, data: [text], ctime, mtime: ctime, size: text.length, _rev: nextRev() });
     const revOf = (p: string) => docs.get(id(p))?._rev;
     const textOf = (p: string) => docs.get(id(p))?.data.join("");
-    return { vault, docs, calls, seed, beforePut, revOf, textOf };
+    const softDelete = (p: string) => {
+        const d = docs.get(id(p))!;
+        docs.set(id(p), { ...d, deleted: true, _rev: nextRev(d._rev) });
+    };
+    return { vault, docs, calls, seed, softDelete, beforePut, beforeCreate, revOf, textOf };
 }
 
 describe("Vault.writeNote modes (stubbed manipulator)", () => {
@@ -185,7 +216,7 @@ describe("Vault.moveNote never replaces (stubbed manipulator)", () => {
         assert.deepEqual([...docs.keys()], ["b/sub/n.md"]);
         assert.equal(docs.get("b/sub/n.md")?.path, "B/sub/n.md");
         assert.equal(docs.get("b/sub/n.md")?.data.join(""), "body");
-        assert.deepEqual(calls.filter((c) => !c.startsWith("get")), ["put B/sub/n.md", "delete A/n.md"]);
+        assert.deepEqual(calls.filter((c) => !c.startsWith("get")), ["put+new B/sub/n.md", "delete A/n.md"]);
     });
 
     it("refuses an existing destination and deletes nothing", async () => {
@@ -389,11 +420,11 @@ describe("Vault.writeNote overwrites through the revision check (stubbed manipul
         assert.equal(upd.docs.size, 0);
     });
 
-    it("creating an absent note is unchanged: the plain put, no revision", async () => {
+    it("creating an absent note is a create-only put, never the library's forced put", async () => {
         const { vault, calls } = stubVault();
         assert.equal(await vault.writeNote("n.md", "fresh"), true);
         assert.equal(await vault.writeNote("m.md", "fresh", { mode: "create" }), true);
-        assert.deepEqual(calls.filter((c) => c.startsWith("put")), ["put n.md", "put m.md"]);
+        assert.deepEqual(calls.filter((c) => c.startsWith("put")), ["put+new n.md", "put+new m.md"]);
     });
 });
 
@@ -689,5 +720,96 @@ describe("Vault.updateNote group commit (stubbed manipulator)", () => {
         assert.deepEqual(new Set(putPaths), new Set(["notes/a.md", "Notes/A.md"]), calls.join(", "));
         assert.equal(putPaths.length, 2, "one group per spelling");
         for (const i of [0, 1, 2, 3]) assert.equal(once(textOf("notes/a.md"), `+e${i}`), 1, textOf("notes/a.md"));
+    });
+});
+
+/**
+ * Issue #88: another writer on the same database (Obsidian, another instance
+ * of this server) creating the path after our existence check. The per-document
+ * lock can't see that writer; the create-only put must refuse instead.
+ */
+describe("Creates hold against other writers (stubbed manipulator)", () => {
+    const bytes = (t: string) => new TextEncoder().encode(t);
+
+    it("write_attachment without overwrite: refused, the other writer's file and revision stay", async () => {
+        const { vault, calls, beforeCreate, seed, revOf, textOf } = stubVault();
+        beforeCreate.push(() => seed("img/a.jpg", "theirs"));
+        await assert.rejects(() => vault.writeAttachment("img/a.jpg", bytes("ours")), (e: any) => e instanceof AttachmentExistsError && e.path === "img/a.jpg");
+        assert.equal(textOf("img/a.jpg"), "theirs");
+        assert.equal(revOf("img/a.jpg")?.split("-")[0], "1");
+        assert.ok(!calls.some((c) => c.startsWith("put ")), calls.join(", "));
+    });
+
+    it("write_attachment with overwrite: replaces the file the other writer created", async () => {
+        const { vault, beforeCreate, seed, textOf } = stubVault();
+        beforeCreate.push(() => seed("img/a.jpg", "theirs", 7));
+        assert.equal(await vault.writeAttachment("img/a.jpg", bytes("ours"), { overwrite: true }), true);
+        assert.equal(textOf("img/a.jpg"), "ours");
+    });
+
+    it("move_attachment onto a path the other writer just created: refused, the source stays", async () => {
+        const { vault, beforeCreate, seed, textOf } = stubVault();
+        seed("img/src.jpg", "source");
+        beforeCreate.push(() => seed("img/dst.jpg", "theirs"));
+        await assert.rejects(() => vault.moveAttachment("img/src.jpg", "img/dst.jpg"), AttachmentExistsError);
+        assert.equal(textOf("img/dst.jpg"), "theirs");
+        assert.equal(textOf("img/src.jpg"), "source");
+    });
+
+    it("write_note create: refused, the other writer's note stays", async () => {
+        const { vault, beforeCreate, seed, textOf } = stubVault();
+        beforeCreate.push(() => seed("n.md", "theirs"));
+        await assert.rejects(() => vault.writeNote("n.md", "ours", { mode: "create" }), NoteExistsError);
+        assert.equal(textOf("n.md"), "theirs");
+    });
+
+    it("move_note onto a path the other writer just created: refused, the source stays", async () => {
+        const { vault, beforeCreate, seed, textOf } = stubVault();
+        seed("a.md", "source");
+        beforeCreate.push(() => seed("b.md", "theirs"));
+        await assert.rejects(() => vault.moveNote("a.md", "b.md"), NoteExistsError);
+        assert.equal(textOf("b.md"), "theirs");
+        assert.equal(textOf("a.md"), "source");
+    });
+
+    it("write_note upsert: replaces the note the other writer created, through the revision check", async () => {
+        const { vault, calls, beforeCreate, seed, textOf } = stubVault();
+        beforeCreate.push(() => seed("n.md", "theirs", 7));
+        assert.equal(await vault.writeNote("n.md", "ours"), true);
+        assert.equal(textOf("n.md"), "ours");
+        assert.deepEqual(calls.filter((c) => c.startsWith("put")), ["put+new n.md", "put@rev n.md"]);
+    });
+
+    it("creates over a file deleted in Obsidian (kept, marked deleted) as a child of its revision", async () => {
+        const { vault, docs, seed, softDelete, textOf, revOf } = stubVault();
+        seed("img/a.jpg", "old");
+        softDelete("img/a.jpg");
+        seed("n.md", "old");
+        softDelete("n.md");
+        assert.equal(await vault.writeAttachment("img/a.jpg", bytes("new")), true);
+        assert.equal(await vault.writeNote("n.md", "new", { mode: "create" }), true);
+        for (const p of ["img/a.jpg", "n.md"]) {
+            assert.equal(textOf(p), "new");
+            assert.equal(docs.get(p)?.deleted, undefined);
+            assert.equal(revOf(p)?.split("-")[0], "3");
+        }
+    });
+
+    it("a deleted file restored by the other writer during our create is not replaced", async () => {
+        const { vault, beforeCreate, seed, softDelete, textOf } = stubVault();
+        seed("img/a.jpg", "old");
+        softDelete("img/a.jpg");
+        beforeCreate.push(() => seed("img/a.jpg", "restored"));
+        await assert.rejects(() => vault.writeAttachment("img/a.jpg", bytes("ours")), AttachmentExistsError);
+        assert.equal(textOf("img/a.jpg"), "restored");
+    });
+
+    it("deleted again by the other writer during our create: tried again from the new revision", async () => {
+        const { vault, beforeCreate, seed, softDelete, textOf } = stubVault();
+        seed("img/a.jpg", "old");
+        softDelete("img/a.jpg");
+        beforeCreate.push(() => softDelete("img/a.jpg"));
+        assert.equal(await vault.writeAttachment("img/a.jpg", bytes("ours")), true);
+        assert.equal(textOf("img/a.jpg"), "ours");
     });
 });

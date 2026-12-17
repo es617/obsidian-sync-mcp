@@ -11,6 +11,7 @@ import type { MetaEntry } from "../lib/livesync-commonlib/src/API/DirectFileMani
 import { isPathProbablyObfuscated, decrypt } from "octagonal-wheels/encryption/encryption";
 import { clearHandlers } from "../lib/livesync-commonlib/src/replication/SyncParamsHandler.ts";
 import { LiveSyncError } from "../lib/livesync-commonlib/src/common/LSError.ts";
+import { isErrorOfMissingDoc } from "../lib/livesync-commonlib/src/pouchdb/utils_couchdb.ts";
 import { PouchDB } from "../lib/livesync-commonlib/src/pouchdb/pouchdb-http.ts";
 import { inspectDatabasePathIdentity, type PathIdentityInspection } from "../lib/livesync-commonlib/src/pouchdb/pathIdentityCompatibility.ts";
 import type { EntryDoc } from "../lib/livesync-commonlib/src/common/types.ts";
@@ -42,6 +43,11 @@ const RETRY_JITTER_MS = 25;
 export const MAX_GROUP = 64;
 /** writeNote's default rounds for replacing an existing note; write_note passes edit_note's budget. */
 const OVERWRITE_MAX_ATTEMPTS = 10;
+/**
+ * Rounds of a create-only put (createAtPath). A round is repeated only when the
+ * document changed between deleted states (deleted again, say) while we wrote.
+ */
+const CREATE_MAX_ATTEMPTS = 3;
 
 /** CouchDB answered false while the note was still at the write's base: not a 409. */
 class WriteNotStoredError extends Error {
@@ -65,6 +71,23 @@ class WriteNotStoredError extends Error {
  * Anything else, a 5xx, a timeout or a dropped connection included, may have
  * been stored, or may still be, after the answer.
  */
+/** A LiveSync file entry as the library's writes take it: chunked from `data`. */
+function savingEntry(path: string, id: DocumentID, data: Blob, info: { ctime: number; mtime: number; size: number }): SavingEntry {
+    const type = determineTypeFromBlob(data);
+    return {
+        _id: id,
+        path: path as FilePathWithPrefix,
+        data,
+        ctime: info.ctime,
+        mtime: info.mtime,
+        size: info.size,
+        type,
+        datatype: type,
+        eden: {},
+        children: [] as string[],
+    } as SavingEntry;
+}
+
 function storedNothing(err: unknown): boolean {
     if (err instanceof WriteNotStoredError || err instanceof LiveSyncError) return true;
     return typeof err === "object" && err !== null && (err as { status?: unknown }).status === 413;
@@ -624,22 +647,66 @@ export class Vault implements VaultBackend {
      * Returns the new revision, or false when CouchDB refused it.
      */
     private async putAtRevision(path: string, id: DocumentID, content: string, ctime: number, baseRevision: string): Promise<string | false> {
-        const data = createTextBlob(content);
-        const type = determineTypeFromBlob(data);
-        const doc = {
-            _id: id,
-            path: path as FilePathWithPrefix,
-            data,
-            ctime,
-            mtime: Date.now(),
-            size: new TextEncoder().encode(content).byteLength,
-            type,
-            datatype: type,
-            eden: {},
-            children: [] as string[],
-        } as SavingEntry;
+        const doc = savingEntry(path, id, createTextBlob(content), { ctime, mtime: Date.now(), size: new TextEncoder().encode(content).byteLength });
         const result = await this.manipulator.liveSyncLocalDB.putDBEntryWithLiveBaseRevision(doc, baseRevision);
         return result ? result.rev : false;
+    }
+
+    /**
+     * Store a new file at `path` only while no live file is there, as one
+     * CouchDB request, so the refusal holds against every writer on the
+     * database (Obsidian, another instance of this server), not only against
+     * this server's own lock.
+     *
+     * The write is a plain (non-forced) put. With no document, or only a
+     * CouchDB tombstone, it carries no revision, and CouchDB answers 409 if a
+     * live document appeared since the check (it also refuses a put naming a
+     * tombstone's revision, so none is named). A file deleted in Obsidian
+     * usually keeps its document, marked `deleted`: the new file is then
+     * stored as the child of that revision, refused if anyone moved it on.
+     *
+     * Returns "created", "exists" (another writer's live file is at the path),
+     * or "not-stored" (the library stored nothing for another reason: a chunk
+     * write failed, or the path is excluded by the vault's sync filters).
+     * A refused create may leave the chunks it uploaded; chunks are content
+     * addressed and shared, so they are reused or cleaned up like any unused
+     * chunk, and nothing points at them.
+     */
+    private async createAtPath(path: string, id: DocumentID, data: Blob, info: { ctime: number; mtime: number; size: number }): Promise<"created" | "exists" | "not-stored"> {
+        const db = this.manipulator.liveSyncLocalDB;
+        const doc = savingEntry(path, id, data, info);
+        for (let attempt = 1; ; attempt++) {
+            clearHandlers();
+            const current = await this.documentState(id);
+            if (current?.live) return "exists";
+            const base = current?.rev;
+            // An undefined base makes the library's live-base write a put with
+            // no _rev: a create, which CouchDB refuses when the document exists.
+            const result = await db.putDBEntryWithLiveBaseRevision({ ...doc }, base as string);
+            if (result) return "created";
+            const now = await this.documentState(id);
+            if (now?.live) return "exists";
+            // Still where it was: the write failed for a reason other than a
+            // 409, and trying again would only fail the same way.
+            if (now?.rev === base || attempt >= CREATE_MAX_ATTEMPTS) return "not-stored";
+            // Deleted again in between: try again from the new revision.
+        }
+    }
+
+    /**
+     * The document at `id` as a create sees it: null when there is none or
+     * only a CouchDB tombstone (a plain get hides both), otherwise its winning
+     * revision and whether it is a live file rather than one LiveSync marked
+     * deleted.
+     */
+    private async documentState(id: DocumentID): Promise<{ rev: string; live: boolean } | null> {
+        try {
+            const doc = (await this.manipulator.liveSyncLocalDB.getRaw(id)) as EntryDoc & { _rev: string; deleted?: boolean };
+            return { rev: doc._rev, live: !doc.deleted };
+        } catch (err) {
+            if (isErrorOfMissingDoc(err)) return null;
+            throw err;
+        }
     }
 
     async writeNote(path: string, content: string, options: NoteWriteOptions = {}): Promise<boolean> {
@@ -655,10 +722,10 @@ export class Vault implements VaultBackend {
      * through another instance of this server can't leave a conflict revision
      * with it. Obsidian's edits arrive by LiveSync replication, which has no
      * revision check, and are still left to LiveSync's conflict handling.
-     * Creating a missing note is still the library's forced put: two instances
-     * creating the same new note at the same moment can still conflict.
+     * Creating a missing note is a create-only put (createAtPath), so a note
+     * another writer created after the check is never replaced by a create.
      */
-    private async writeNoteUnlocked(path: string, id: DocumentID, content: string, { mode = "upsert", maxAttempts = OVERWRITE_MAX_ATTEMPTS, minRetryMs = 0 }: NoteWriteOptions): Promise<boolean> {
+    private async writeNoteUnlocked(path: string, id: DocumentID, content: string, { mode = "upsert", maxAttempts = OVERWRITE_MAX_ATTEMPTS, minRetryMs = 0 }: NoteWriteOptions, secondTry = false): Promise<boolean> {
         // Clear cached PBKDF2 salt so we re-fetch from CouchDB before encrypting.
         // Prevents stale salt after Obsidian "Overwrite remote" rebuilds (issue #686).
         clearHandlers();
@@ -679,13 +746,20 @@ export class Vault implements VaultBackend {
             }
         }
 
-        const blob = createTextBlob(content);
         const now = Date.now();
-        return await this.manipulator.put(path, blob, {
+        const created = await this.createAtPath(path, id, createTextBlob(content), {
             ctime: now,
             mtime: now,
             size: new TextEncoder().encode(content).byteLength,
         });
+        if (created === "created") return true;
+        if (created === "not-stored") return false;
+        // Another writer created the note after our check.
+        if (mode === "create") throw new NoteExistsError(path);
+        // An upsert replaces it, as it would have had it come after that write.
+        // Once only: if the note is deleted again meanwhile, report not stored.
+        if (secondTry) return false;
+        return await this.writeNoteUnlocked(path, id, content, { mode, maxAttempts, minRetryMs }, true);
     }
 
     async deleteNote(path: string): Promise<boolean> {
@@ -757,25 +831,32 @@ export class Vault implements VaultBackend {
     }
 
     /**
-     * The library's put always writes over the current revision, so "create
-     * unless it exists" can't be one CouchDB request. Callers hold the
-     * document's lock instead, which covers writes made by this server; a
-     * concurrent write from Obsidian is left to LiveSync's conflict handling.
+     * Callers hold the document's lock. A missing file is created with a
+     * create-only put (createAtPath), so without `overwrite` a file another
+     * writer (Obsidian, another instance) saved after the check is refused
+     * rather than replaced. Replacing an existing file (`overwrite`) is the
+     * library's put over the current revision, as before.
      */
     private async writeAttachmentUnlocked(path: string, data: Uint8Array, { overwrite = false }: WriteOptions): Promise<boolean> {
         clearHandlers();
-        let ctime = Date.now();
-        const existing = await this.manipulator.get(path as FilePathWithPrefix, true);
-        if (existing && !overwrite) throw new AttachmentExistsError(path);
-        if (existing && "ctime" in existing) {
-            ctime = existing.ctime;
-        }
         // A binary blob makes the library store a "newnote" (binary) entry,
         // chunked and encrypted exactly as LiveSync does for files added in Obsidian.
         // Copy into a fresh ArrayBuffer-backed view: the blob type wants one.
         const blob = createBinaryBlob(new Uint8Array(data));
+        let existing = await this.manipulator.get(path as FilePathWithPrefix, true);
+        if (existing && !overwrite) throw new AttachmentExistsError(path);
+        if (!existing) {
+            const now = Date.now();
+            const id = await this.manipulator.path2id(path as FilePathWithPrefix);
+            const created = await this.createAtPath(path, id, blob, { ctime: now, mtime: now, size: data.byteLength });
+            if (created === "created") return true;
+            if (created === "not-stored") return false;
+            if (!overwrite) throw new AttachmentExistsError(path);
+            // Another writer created it after our check; overwrite replaces it.
+            existing = await this.manipulator.get(path as FilePathWithPrefix, true);
+        }
         return await this.manipulator.put(path, blob, {
-            ctime,
+            ctime: existing && "ctime" in existing ? existing.ctime : Date.now(),
             mtime: Date.now(),
             size: data.byteLength,
         });
