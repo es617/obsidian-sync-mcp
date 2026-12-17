@@ -55,7 +55,7 @@ async function rawAllDocIds(db: string): Promise<string[]> {
 }
 
 // Reset databases so the harness is idempotent across runs.
-for (const db of ["obfvault", "plainvault", "keyedvault", "casevault", "watchervault", "attachvault", "movevault", "nfcvault", "freshnfc", "freshlegacy", "internalvault", "notemodevault", "revisionvault", "groupvault"]) {
+for (const db of ["obfvault", "plainvault", "keyedvault", "casevault", "watchervault", "attachvault", "movevault", "nfcvault", "freshnfc", "freshlegacy", "internalvault", "notemodevault", "revisionvault", "groupvault", "createracevault"]) {
     await fetch(`${base.couchdbUrl}/${db}`, { method: "DELETE", headers: auth });
     const res = await fetch(`${base.couchdbUrl}/${db}`, { method: "PUT", headers: auth });
     if (!res.ok) throw new Error(`could not create ${db}: ${res.status}`);
@@ -469,6 +469,88 @@ step("Notes: create/update modes, concurrent creates, moves never replace");
     assert.equal(await v.readNote(oneWon ? "C/two.md" : "C/one.md"), oneWon ? "two" : "one", "the other source is kept");
     await v.close();
     console.log("create/update modes, deleted notes, concurrent creates and no-replace moves OK");
+}
+
+// --- #88: a create refused against another writer on the same database ---
+// Two instances have separate locks, so only CouchDB can refuse the second
+// create. Instance a is paused after its existence check, b creates the path,
+// then a's save goes ahead: it must be refused, b's bytes and revision kept.
+step("#88: creates across two instances are refused at CouchDB, not only by the lock");
+{
+    const cfg = { ...base, database: "createracevault", passphrase, obfuscatePaths: true };
+    const a = new Vault(cfg);
+    await a.init();
+    const b = new Vault(cfg);
+    await b.init();
+    const db = (a as any).manipulator.liveSyncLocalDB;
+    const origPut = db.putDBEntryWithLiveBaseRevision.bind(db);
+    /** Run `other` once, after a's existence check and before a's save. */
+    const between = (other: () => Promise<unknown>) => {
+        db.putDBEntryWithLiveBaseRevision = async (...args: unknown[]) => {
+            db.putDBEntryWithLiveBaseRevision = origPut;
+            await other();
+            return await origPut(...args);
+        };
+    };
+    const rawDoc = async (v: Vault, path: string) => {
+        const id = await (v as any).manipulator.path2id(path);
+        const res = await fetch(`${base.couchdbUrl}/createracevault/${encodeURIComponent(id)}?conflicts=true`, { headers: auth });
+        return (await res.json()) as any;
+    };
+    const bytesOf = async (v: Vault, path: string) => Buffer.from(readContent((await (v as any).manipulator.get(path)) as any) as ArrayBuffer);
+    const mine = new Uint8Array(randomBytes(8192));
+    const theirs = new Uint8Array(randomBytes(8192));
+
+    // Attachment create without overwrite: refused; b's file stays at generation 1.
+    between(() => b.writeAttachment("Img/race.jpg", theirs));
+    await assert.rejects(() => a.writeAttachment("Img/race.jpg", mine), AttachmentExistsError);
+    assert.ok((await bytesOf(b, "Img/race.jpg")).equals(Buffer.from(theirs)), "the first writer's bytes are kept");
+    let raw = await rawDoc(b, "Img/race.jpg");
+    assert.ok(/^1-/.test(raw._rev) && !raw._conflicts, `no new revision or conflict branch: ${raw._rev} ${JSON.stringify(raw._conflicts)}`);
+
+    // With overwrite, the same race replaces b's file.
+    between(() => b.writeAttachment("Img/over.jpg", theirs));
+    assert.equal(await a.writeAttachment("Img/over.jpg", mine, { overwrite: true }), true);
+    assert.ok((await bytesOf(b, "Img/over.jpg")).equals(Buffer.from(mine)), "overwrite replaces");
+
+    // A move onto a path b just created: refused, the source stays.
+    assert.equal(await a.writeAttachment("Img/src.jpg", mine), true);
+    between(() => b.writeAttachment("Img/dst.jpg", theirs));
+    await assert.rejects(() => a.moveAttachment("Img/src.jpg", "Img/dst.jpg"), AttachmentExistsError);
+    assert.ok((await bytesOf(b, "Img/dst.jpg")).equals(Buffer.from(theirs)), "destination kept");
+    assert.ok(await a.getAttachmentInfo("Img/src.jpg"), "source kept");
+
+    // Notes: create refused, upsert replaces on top of b's note (no conflict branch).
+    between(() => b.writeNote("N/race.md", "theirs"));
+    await assert.rejects(() => a.writeNote("N/race.md", "mine", { mode: "create" }), NoteExistsError);
+    assert.equal(await b.readNote("N/race.md"), "theirs");
+    between(() => b.writeNote("N/upsert.md", "theirs"));
+    assert.equal(await a.writeNote("N/upsert.md", "mine"), true);
+    assert.equal(await b.readNote("N/upsert.md"), "mine");
+    raw = await rawDoc(b, "N/upsert.md");
+    assert.ok(/^2-/.test(raw._rev) && !raw._conflicts, `upsert lands on top of b's note: ${raw._rev} ${JSON.stringify(raw._conflicts)}`);
+
+    // Deleted files (LiveSync's soft delete, and a CouchDB tombstone) can be
+    // created again, and a restore by b while a creates is not replaced.
+    assert.equal(await b.deleteAttachment("Img/race.jpg"), true);
+    assert.equal(await a.writeAttachment("Img/race.jpg", mine), true, "a soft-deleted file doesn't count as existing");
+    assert.ok((await bytesOf(b, "Img/race.jpg")).equals(Buffer.from(mine)));
+    raw = await rawDoc(b, "Img/race.jpg");
+    assert.ok(!raw.deleted && !raw._conflicts, `recreated live, no conflict: ${JSON.stringify({ rev: raw._rev, deleted: raw.deleted, c: raw._conflicts })}`);
+    raw = await rawDoc(b, "Img/over.jpg");
+    await fetch(`${base.couchdbUrl}/createracevault/${encodeURIComponent(raw._id)}?rev=${raw._rev}`, { method: "DELETE", headers: auth });
+    assert.equal(await a.getAttachmentInfo("Img/over.jpg"), null);
+    assert.equal(await a.writeAttachment("Img/over.jpg", theirs), true, "a tombstoned document doesn't count as existing");
+    assert.ok((await bytesOf(b, "Img/over.jpg")).equals(Buffer.from(theirs)));
+    assert.equal(await b.deleteAttachment("Img/race.jpg"), true);
+    between(() => b.writeAttachment("Img/race.jpg", theirs));
+    await assert.rejects(() => a.writeAttachment("Img/race.jpg", mine), AttachmentExistsError);
+    assert.ok((await bytesOf(b, "Img/race.jpg")).equals(Buffer.from(theirs)), "a restore after the check is not replaced");
+    raw = await rawDoc(b, "Img/race.jpg");
+    assert.ok(!raw._conflicts, `no conflict branch: ${JSON.stringify(raw._conflicts)}`);
+    await a.close();
+    await b.close();
+    console.log("creates refused across instances; overwrite, upsert and recreate after delete still work");
 }
 
 step("NFC path identity: vault declared nfc-path-identity-v1 (LiveSync 1.0.49+ default) is detected");
