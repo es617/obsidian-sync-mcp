@@ -598,6 +598,29 @@ describe("E2E: attachments", () => {
         assert.ok(meta.includes("Embedded or linked in: Welcome.md"), meta);
     });
 
+    it("read_attachment shows an image to the model and serves other files once through a download URL", async () => {
+        const shown = await mcpCall("tools/call", { name: "read_attachment", arguments: { path: "Attachments/shot.png" } });
+        const image = shown?.result?.content?.find((c: any) => c.type === "image");
+        assert.equal(image?.mimeType, "image/png", JSON.stringify(shown));
+        assert.deepEqual(new Uint8Array(Buffer.from(image.data, "base64")), png);
+
+        const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x00, 0xff]);
+        await writeFile(join(vaultDir, "Attachments/doc.pdf"), pdf);
+        const out = await callTool("read_attachment", { path: "Attachments/doc.pdf" });
+        const url = out.match(/http:\/\/localhost:\d+\/attachments\/download\/[A-Za-z0-9_-]{43}/)?.[0];
+        assert.ok(url, out);
+        // No Authorization header: the token in the URL is the credential.
+        const resp = await fetch(url);
+        assert.equal(resp.status, 200);
+        assert.equal(resp.headers.get("content-type"), "application/pdf");
+        assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), pdf);
+        assert.equal((await fetch(url)).status, 404, "the URL works once");
+        await unlink(join(vaultDir, "Attachments/doc.pdf"));
+
+        assert.match(await callTool("read_attachment", { path: "../outside.png" }), /Invalid/);
+        assert.match(await callTool("read_attachment", { path: "Welcome.md" }), /Invalid attachment path/);
+    });
+
     it("rejects an upload over ATTACHMENT_MAX_BYTES and writes nothing", async () => {
         const out = await callTool("create_attachment_upload", { path: "Attachments/big.pdf" });
         const url = out.match(/http:\/\/\S+\/attachments\/upload\/[A-Za-z0-9_-]+/)![0];
@@ -675,14 +698,18 @@ describe("E2E: attachments", () => {
         assert.match(await callTool("write_attachment", { path: ".obsidian/plugins/x/main.js", content_base64: "AQID" }), /Invalid attachment path/);
     });
 
-    it("exposes only the read tools and no upload route under READ_ONLY", async () => {
+    it("exposes only the read tools and no upload route under READ_ONLY, and still serves downloads", async () => {
         await stopServer();
-        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", ATTACHMENTS_ENABLED: "true", READ_ONLY: "true" });
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", ATTACHMENTS_ENABLED: "true", READ_ONLY: "true", BASE_URL: `http://localhost:${PORT}` });
         const list = await mcpCall("tools/list", {});
         const tools: string[] = (list?.result?.tools ?? []).map((t: any) => t.name);
-        assert.deepEqual(tools.filter((t) => t.includes("attachment")).sort(), ["get_attachment_metadata", "list_attachments"]);
+        assert.deepEqual(tools.filter((t) => t.includes("attachment")).sort(), ["get_attachment_metadata", "list_attachments", "read_attachment"]);
         const resp = await fetch(`http://localhost:${PORT}/attachments/upload/anything`, { method: "PUT", body: png });
         assert.equal(resp.status, 404);
+        const out = await callTool("read_attachment", { path: "Attachments/shot.png", download: true });
+        const url = out.match(/http:\/\/localhost:\d+\/attachments\/download\/[A-Za-z0-9_-]{43}/)?.[0];
+        assert.ok(url, out);
+        assert.deepEqual(new Uint8Array(await (await fetch(url)).arrayBuffer()), png);
     });
 });
 

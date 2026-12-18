@@ -18,6 +18,7 @@ function fakeBackend(withRemote = false) {
         writeAttachment: async (p) => { calls.push(`writeAtt:${p}`); return true; },
         deleteAttachment: async (p) => { calls.push(`deleteAtt:${p}`); return true; },
         moveAttachment: async (f, t) => { calls.push(`moveAtt:${f}->${t}`); return true; },
+        readAttachment: async (p) => { calls.push(`readAtt:${p}`); return new Uint8Array([7]); },
         getAttachmentInfo: async (p) => { calls.push(`attInfo:${p}`); return null; },
     };
     if (withRemote) {
@@ -30,14 +31,15 @@ function fakeBackend(withRemote = false) {
 }
 
 describe("readOnlyVault", () => {
-    it("rejects attachment writes and delegates getAttachmentInfo", async () => {
+    it("rejects attachment writes and delegates readAttachment and getAttachmentInfo", async () => {
         const { backend, calls } = fakeBackend();
         const ro = readOnlyVault(backend);
         await assert.rejects(ro.writeAttachment("a.png", new Uint8Array([1])), { message: READ_ONLY_MESSAGE });
         await assert.rejects(ro.deleteAttachment("a.png"), { message: READ_ONLY_MESSAGE });
         await assert.rejects(ro.moveAttachment("a.png", "b.png"), { message: READ_ONLY_MESSAGE });
         assert.equal(await ro.getAttachmentInfo("a.png"), null);
-        assert.deepEqual(calls, ["attInfo:a.png"]);
+        assert.deepEqual(await ro.readAttachment("a.png"), new Uint8Array([7]));
+        assert.deepEqual(calls, ["attInfo:a.png", "readAtt:a.png"]);
     });
 
     it("rejects writeNote, deleteNote and moveNote without touching the backend", async () => {

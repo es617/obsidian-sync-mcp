@@ -1,5 +1,5 @@
 // Shared test fixture for the attachment tests (not a test file itself).
-import { AttachmentExistsError, type VaultBackend, type AttachmentInfo, type WriteOptions } from "./vault-backend.js";
+import { AttachmentExistsError, AttachmentTooLargeError, type VaultBackend, type AttachmentInfo, type ReadOptions, type WriteOptions } from "./vault-backend.js";
 
 /** In-memory attachment store; only the attachment methods are used here. */
 export function memoryAttachments() {
@@ -10,6 +10,12 @@ export function memoryAttachments() {
             const ctime = files.get(path)?.ctime ?? 1;
             files.set(path, { data, ctime, mtime: 2 });
             return true;
+        },
+        readAttachment: async (path: string, { maxBytes }: ReadOptions = {}) => {
+            const f = files.get(path);
+            if (!f) return null;
+            if (maxBytes !== undefined && f.data.byteLength > maxBytes) throw new AttachmentTooLargeError(path, f.data.byteLength, maxBytes);
+            return f.data;
         },
         deleteAttachment: async (path: string) => files.delete(path),
         moveAttachment: async (from: string, to: string, { overwrite = false }: WriteOptions = {}) => {

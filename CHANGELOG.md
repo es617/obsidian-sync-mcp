@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **`read_attachment`: agents can now see images and get the bytes of other attachments (#21).** An image (`gif`, `jpeg`, `jpg`, `png`, `webp`) comes back as image content the model sees. A JPEG or PNG over `ATTACHMENT_READ_INLINE_MAX_BYTES` (default 1 MB), or a JPEG stored sideways with an EXIF orientation, is turned upright and scaled to fit 1568 px before it is sent; other images over the limit, PDFs, audio and video come back as a single-use download URL, `GET BASE_URL/attachments/download/<token>`, the mirror of the upload URL: 32 random bytes, one path, one request, `ATTACHMENT_DOWNLOAD_TTL_SECONDS` (default 600). `download=true` gets the URL for an image too. Reading is allowed under `READ_ONLY`; like the other attachment tools it needs `ATTACHMENTS_ENABLED=true`. Files over `ATTACHMENT_MAX_BYTES` are not read, since the whole file is loaded into memory. In CouchDB mode the file's chunks are fetched and decrypted through livesync-commonlib, the same path `move_attachment` already used.
+
+### Dependencies
+- Add `jpeg-js` and `pngjs` (pure JavaScript, no native code) to decode and scale large images.
+
 ## 0.15.2
 
 ### Fixes

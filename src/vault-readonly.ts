@@ -24,6 +24,7 @@ export function readOnlyVault(inner: VaultBackend): VaultBackend {
         getMetadata: (path) => inner.getMetadata(path),
         listNotes: (folder) => inner.listNotes(folder),
         listNotesWithMtime: (folder) => inner.listNotesWithMtime(folder),
+        readAttachment: (path, options) => inner.readAttachment(path, options),
         getAttachmentInfo: (path) => inner.getAttachmentInfo(path),
         listAttachments: inner.listAttachments?.bind(inner),
         watchChanges: inner.watchChanges?.bind(inner),

@@ -46,9 +46,11 @@
         "diff-match-patch": "^1.0.5",
         "fastmcp": "^3.34.0",
         "fflate": "^0.8.2",
+        "jpeg-js": "0.4.4",
         "markdown-it": "15.0.3",
         "minimatch": "^10",
         "octagonal-wheels": "^0.1.56",
+        "pngjs": "7.0.0",
         "pouchdb-adapter-http": "^9.0.0",
         "pouchdb-core": "^9.0.0",
         "pouchdb-errors": "^9.0.0",
@@ -65,6 +67,7 @@
     "devDependencies": {
         "@modelcontextprotocol/client": "2.4.0",
         "@types/node": "^22",
+        "@types/pngjs": "^6.0.5",
         "tsup": "^8",
         "tsx": "^4",
         "typescript": "^5"

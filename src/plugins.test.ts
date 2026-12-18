@@ -11,6 +11,7 @@ import { registerTools } from "./tools.js";
 import { registerAttachmentTools } from "./attachment-tools.js";
 import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
 import { UploadRegistry } from "./uploads.js";
+import { DownloadRegistry } from "./downloads.js";
 import { UpdateRetriesExhaustedError } from "./vault-backend.js";
 import { BUILT_IN_TOOL_NAMES, guardedVault, loadPlugins, parsePluginPolicy, pluginDirectory, PluginWriteError, trackToolNames, type PluginPolicy } from "./plugins.js";
 
@@ -428,7 +429,7 @@ describe("plugin tools: names, registration and the context", () => {
         registerAttachmentTools(server as any, {
             vault, searchIndex, vaultName: "vault", readOnly: false, writeFolders: null,
             allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS), maxBytes: 1000, base64MaxBytes: 10,
-            registry: new UploadRegistry(), baseUrl: "http://localhost:8787",
+            readInlineMaxBytes: 1000, registry: new UploadRegistry(), downloadRegistry: new DownloadRegistry(), baseUrl: "http://localhost:8787",
         });
         assert.deepEqual([...BUILT_IN_TOOL_NAMES].sort(), names.sort());
     });

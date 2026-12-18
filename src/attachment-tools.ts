@@ -5,6 +5,10 @@
  * single-use URL and the agent sends the raw bytes there out of band (see
  * uploads.ts). write_attachment takes base64 inline, for small files only,
  * because every byte of a tool argument is a model output token.
+ *
+ * read_attachment works the other way round: images come back as image
+ * content the model sees (see image-preview.ts), and other files as a
+ * single-use download URL (see downloads.ts).
  */
 
 import type { FastMCP } from "fastmcp";
@@ -13,8 +17,10 @@ import { makeDeepLink } from "./deeplink.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
 import { allowedActions, checkWrite, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
-import { validateAttachmentPath, attachmentExtension } from "./attachment-path.js";
+import { validateAttachmentPath, attachmentExtension, ATTACHMENT_MIME_TYPES } from "./attachment-path.js";
 import { UPLOAD_ROUTE_PREFIX, type UploadRegistry } from "./uploads.js";
+import { DOWNLOAD_ROUTE_PREFIX, type DownloadRegistry } from "./downloads.js";
+import { INLINE_IMAGE_EXTENSIONS, prepareImage } from "./image-preview.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 export const LIST_ATTACHMENTS_DEFAULT_LIMIT = 100;
@@ -28,12 +34,15 @@ export interface AttachmentToolOptions {
     readOnly: boolean;
     writeFolders: WriteScope;
     allowedExtensions: ReadonlySet<string>;
-    /** Largest file accepted by the upload URL. */
+    /** Largest file accepted by the upload URL, and largest file loaded to read or move it. */
     maxBytes: number;
     /** Largest decoded file accepted inline by write_attachment. */
     base64MaxBytes: number;
+    /** Largest image read_attachment returns inline, after scaling. */
+    readInlineMaxBytes: number;
     registry: UploadRegistry;
-    /** Public base URL of this server, used to build upload URLs. */
+    downloadRegistry: DownloadRegistry;
+    /** Public base URL of this server, used to build upload and download URLs. */
     baseUrl: string;
 }
 
@@ -68,7 +77,7 @@ export function decodeBase64Strict(input: string): Uint8Array {
 }
 
 export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOptions) {
-    const { vault, searchIndex, vaultName, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, registry } = opts;
+    const { vault, searchIndex, vaultName, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, readInlineMaxBytes, registry, downloadRegistry } = opts;
     const baseUrl = opts.baseUrl.replace(/\/+$/, "");
     const extList = [...allowedExtensions].sort().join(", ");
     const writeScopeNote = describeWriteScope(writeFolders);
@@ -118,6 +127,67 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             if (backlinks.length > 0) lines.push(`\nEmbedded or linked in: ${backlinks.join(", ")}`);
             lines.push(`\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`);
             return lines.join("\n");
+        },
+    });
+
+    server.addTool({
+        name: "read_attachment",
+        description:
+            `Read an attachment (${extList}). An image (${[...INLINE_IMAGE_EXTENSIONS].sort().join(", ")}) comes back as an image you can see, scaled down when it is large. ` +
+            "Any other file, or an image too large to show, comes back as a one-time URL that serves the raw bytes, " +
+            "e.g. `curl -fsS -o file.pdf '<url>'`, for a tool that can open it. Pass download=true to get that URL for an image too, e.g. for the original file.",
+        parameters: z.object({
+            path: z.string().describe("Vault-relative attachment path, e.g. 'Attachments/screenshot.png'"),
+            download: z.boolean().optional().describe("Return a one-time download URL instead of showing an image. Default false."),
+        }),
+        execute: async ({ path, download }) => {
+            const invalid = checkPath(path);
+            if (invalid) return invalid;
+            const info = await vault.getAttachmentInfo(path);
+            if (!info) return `Attachment not found: ${path}`;
+            const link = `[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            const tooLarge = `Attachment is ${formatBytes(info.size)}, over the ${formatBytes(maxBytes)} limit for reading it here. Open it in Obsidian instead.\n${link}`;
+            if (info.size > maxBytes) return tooLarge;
+            const ext = attachmentExtension(path);
+            let notShown = "";
+            if (!download && INLINE_IMAGE_EXTENSIONS.has(ext)) {
+                let bytes: Uint8Array | null;
+                try {
+                    bytes = await vault.readAttachment(path, { maxBytes });
+                } catch (err) {
+                    if (err instanceof AttachmentTooLargeError) return tooLarge;
+                    throw err;
+                }
+                if (!bytes) return `Attachment not found: ${path}`;
+                const image = prepareImage(bytes, ext, readInlineMaxBytes);
+                if (image) {
+                    const size = image.scaled;
+                    const scaled = size ? ` Scaled from ${size.originalWidth}×${size.originalHeight} to ${size.width}×${size.height}; pass download=true for the original.` : "";
+                    return {
+                        content: [
+                            { type: "text", text: `**${path}** (${formatBytes(info.size)}).${scaled}\n${link}` },
+                            { type: "image", data: Buffer.from(image.data).toString("base64"), mimeType: image.mimeType },
+                        ],
+                    };
+                }
+                notShown = `This image can't be shown inline (over ${formatBytes(readInlineMaxBytes)} after scaling, or not decodable). `;
+            }
+            let handle;
+            try {
+                handle = downloadRegistry.create(path);
+            } catch (err) {
+                return (err as Error).message;
+            }
+            const url = `${baseUrl}${DOWNLOAD_ROUTE_PREFIX}${handle.token}`;
+            return [
+                `${notShown}Download URL for ${path} (${formatBytes(info.size)}, ${ATTACHMENT_MIME_TYPES[ext]}; single use, expires ${new Date(handle.expiresAt).toISOString()}):`,
+                url,
+                "",
+                "Fetch the raw bytes with GET, for example:",
+                `curl -fsS -o /path/to/local/file '${url}'`,
+                "",
+                link,
+            ].join("\n");
         },
     });
 

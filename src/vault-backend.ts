@@ -108,10 +108,15 @@ export interface MoveOptions extends WriteOptions {
     maxBytes?: number;
 }
 
-/** A move would have to load a file larger than `MoveOptions.maxBytes`. */
+export interface ReadOptions {
+    /** Largest file to load into memory; a larger one throws AttachmentTooLargeError. */
+    maxBytes?: number;
+}
+
+/** A read or move would have to load a file larger than its `maxBytes`. */
 export class AttachmentTooLargeError extends Error {
     constructor(readonly path: string, readonly size: number, readonly limit: number) {
-        super(`Attachment is ${size} bytes, over the ${limit}-byte limit for moving it: ${path}`);
+        super(`Attachment is ${size} bytes, over the ${limit}-byte limit for loading it: ${path}`);
         this.name = "AttachmentTooLargeError";
     }
 }
@@ -164,6 +169,8 @@ export interface VaultBackend {
      * AttachmentExistsError, checked in the same step as the write.
      */
     writeAttachment(path: string, data: Uint8Array, options?: WriteOptions): Promise<boolean>;
+    /** The file's bytes, or null when there is no attachment at `path`. */
+    readAttachment(path: string, options?: ReadOptions): Promise<Uint8Array | null>;
     deleteAttachment(path: string): Promise<boolean>;
     moveAttachment(from: string, to: string, options?: MoveOptions): Promise<boolean>;
     getAttachmentInfo(path: string): Promise<AttachmentInfo | null>;

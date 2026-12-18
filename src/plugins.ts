@@ -99,7 +99,7 @@ const TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 export const BUILT_IN_TOOL_NAMES: ReadonlySet<string> = new Set([
     "read_note", "write_note", "edit_note", "delete_note", "move_note", "get_note_metadata",
     "list_notes", "search_notes", "list_folders", "list_tags",
-    "get_attachment_metadata", "list_attachments", "create_attachment_upload", "write_attachment", "delete_attachment", "move_attachment",
+    "get_attachment_metadata", "list_attachments", "read_attachment", "create_attachment_upload", "write_attachment", "delete_attachment", "move_attachment",
 ]);
 
 /** A readable message for anything thrown, not only an Error. */

@@ -16,7 +16,7 @@ import { PouchDB } from "../lib/livesync-commonlib/src/pouchdb/pouchdb-http.ts";
 import { inspectDatabasePathIdentity, type PathIdentityInspection } from "../lib/livesync-commonlib/src/pouchdb/pathIdentityCompatibility.ts";
 import type { EntryDoc } from "../lib/livesync-commonlib/src/common/types.ts";
 import { parseFrontmatterAndLinks } from "./parse.js";
-import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type RevisedNote, type UpdateOptions, type UpdateResult, type NoteWriteOptions, type MoveOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type AttachmentChangeCallback, type WriteOptions } from "./vault-backend.js";
+import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type RevisedNote, type UpdateOptions, type UpdateResult, type NoteWriteOptions, type MoveOptions, type ReadOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type AttachmentChangeCallback, type WriteOptions } from "./vault-backend.js";
 import { KeyedLock } from "./keyed-lock.js";
 import { validateNotePath, isValidNotePath } from "./note-path.js";
 import { validateAttachmentPath, isValidAttachmentPath } from "./attachment-path.js";
@@ -889,10 +889,8 @@ export class Vault implements VaultBackend {
             if (fromId !== toId && !options.overwrite && (await this.manipulator.get(to as FilePathWithPrefix, true))) {
                 throw new AttachmentExistsError(to);
             }
-            const entry = await this.manipulator.get(from as FilePathWithPrefix);
-            if (!entry || !("data" in entry)) return false;
-            const content = readContent(entry as LoadedEntry);
-            const bytes = typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
+            const bytes = await this.loadAttachment(from);
+            if (!bytes) return false;
             // The stored size can understate the file; check what was loaded too.
             if (maxBytes !== undefined && bytes.byteLength > maxBytes) throw new AttachmentTooLargeError(from, bytes.byteLength, maxBytes);
             if (fromId === toId) {
@@ -912,6 +910,28 @@ export class Vault implements VaultBackend {
             if (!deleted) throw new AttachmentMoveIncompleteError(from, to);
             return true;
         });
+    }
+
+    async readAttachment(path: string, { maxBytes }: ReadOptions = {}): Promise<Uint8Array | null> {
+        validateAttachmentPath(path);
+        // Checked from metadata first, like a move: a file added in Obsidian
+        // can be far larger than anything worth loading here.
+        const meta = await this.manipulator.get(path as FilePathWithPrefix, true);
+        if (!meta) return null;
+        if (maxBytes !== undefined && !(Number.isFinite(meta.size) && meta.size <= maxBytes)) {
+            throw new AttachmentTooLargeError(path, meta.size, maxBytes);
+        }
+        const bytes = await this.loadAttachment(path);
+        if (bytes && maxBytes !== undefined && bytes.byteLength > maxBytes) throw new AttachmentTooLargeError(path, bytes.byteLength, maxBytes);
+        return bytes;
+    }
+
+    /** Fetch the file's chunks and join them, decrypted, into its bytes. */
+    private async loadAttachment(path: string): Promise<Uint8Array | null> {
+        const entry = await this.manipulator.get(path as FilePathWithPrefix);
+        if (!entry || !("data" in entry)) return null;
+        const content = readContent(entry as LoadedEntry);
+        return typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
     }
 
     async getAttachmentInfo(path: string): Promise<AttachmentInfo | null> {
