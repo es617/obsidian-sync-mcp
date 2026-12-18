@@ -2,6 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { registerAttachmentTools, decodeBase64Strict, formatBytes, estimateBase64Tokens, type AttachmentToolOptions } from "./attachment-tools.js";
 import { UploadRegistry, UPLOAD_ROUTE_PREFIX, mountAttachmentUpload } from "./uploads.js";
+import { DownloadRegistry, DOWNLOAD_ROUTE_PREFIX } from "./downloads.js";
+import { PNG } from "pngjs";
 import { Hono } from "hono";
 import { memoryAttachments } from "./attachment-test-fixtures.js";
 import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
@@ -9,11 +11,13 @@ import { SearchIndex } from "./search.js";
 import { AttachmentTooLargeError, AttachmentMoveIncompleteError } from "./vault-backend.js";
 import { parseWriteFolders } from "./write-scope.js";
 
-type Tool = { name: string; description: string; parameters: any; execute: (args: any) => Promise<string> };
+type ImageResult = { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] };
+type Tool = { name: string; description: string; parameters: any; execute: (args: any) => Promise<any> };
 
 function setup(overrides: Partial<AttachmentToolOptions> = {}) {
     const { vault, files } = memoryAttachments();
     const registry = new UploadRegistry();
+    const downloadRegistry = new DownloadRegistry();
     const tools: Tool[] = [];
     const server = { addTool: (t: Tool) => tools.push(t) };
     const searchIndex = new SearchIndex();
@@ -29,7 +33,9 @@ function setup(overrides: Partial<AttachmentToolOptions> = {}) {
         allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS),
         maxBytes: 1000,
         base64MaxBytes: 10,
+        readInlineMaxBytes: 500,
         registry,
+        downloadRegistry,
         baseUrl: "https://mcp.example.com/",
         ...overrides,
     });
@@ -43,7 +49,7 @@ function setup(overrides: Partial<AttachmentToolOptions> = {}) {
         files.set(path, { data: new Uint8Array(size), ctime: 1, mtime });
         searchIndex.updateAttachment(path, size, mtime);
     };
-    return { tools, files, registry, call, embed, put, searchIndex, vault };
+    return { tools, files, registry, downloadRegistry, call, embed, put, searchIndex, vault };
 }
 
 const b64 = (arr: number[]) => Buffer.from(arr).toString("base64");
@@ -51,9 +57,78 @@ const b64 = (arr: number[]) => Buffer.from(arr).toString("base64");
 describe("attachment tool registration", () => {
     it("registers all tools, and only metadata in read-only mode", () => {
         assert.deepEqual(setup().tools.map((t) => t.name).sort(), [
-            "create_attachment_upload", "delete_attachment", "get_attachment_metadata", "list_attachments", "move_attachment", "write_attachment",
+            "create_attachment_upload", "delete_attachment", "get_attachment_metadata", "list_attachments", "move_attachment", "read_attachment", "write_attachment",
         ]);
-        assert.deepEqual(setup({ readOnly: true }).tools.map((t) => t.name).sort(), ["get_attachment_metadata", "list_attachments"]);
+        assert.deepEqual(setup({ readOnly: true }).tools.map((t) => t.name).sort(), ["get_attachment_metadata", "list_attachments", "read_attachment"]);
+    });
+});
+
+/** A PNG of smooth waves: large as PNG, small as JPEG, like a photo. */
+function makePng(width: number, height: number): Uint8Array {
+    const png = new PNG({ width, height });
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            png.data.set([128 + 127 * Math.sin(x / 7) * Math.cos(y / 11), 128 + 127 * Math.sin((x + y) / 13), 128, 255].map(Math.round), (y * width + x) * 4);
+        }
+    }
+    return new Uint8Array(PNG.sync.write(png));
+}
+
+describe("read_attachment", () => {
+    /** The token of the download URL in a read_attachment answer, checked to be under the base URL. */
+    const downloadToken = (out: string) => {
+        const url = out.match(/https:\/\/\S+/)?.[0]?.replace(/'$/, "") ?? "";
+        assert.ok(url.startsWith(`https://mcp.example.com${DOWNLOAD_ROUTE_PREFIX}`), out);
+        return url.slice(url.lastIndexOf("/") + 1);
+    };
+
+    it("returns a small image as image content the model sees", async () => {
+        const { call, files } = setup();
+        const png = makePng(2, 2);
+        files.set("Attachments/a.png", { data: png, ctime: 1, mtime: 2 });
+        const out: ImageResult = await call("read_attachment", { path: "Attachments/a.png" });
+        assert.equal(out.content.length, 2);
+        const [text, image] = out.content;
+        assert.ok(text.type === "text" && text.text.startsWith("**Attachments/a.png**") && text.text.includes("obsidian://open"), JSON.stringify(text));
+        assert.deepEqual(image, { type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" });
+    });
+
+    it("scales an image over the inline limit and says so", async () => {
+        const { call, files } = setup({ maxBytes: 10_000_000, readInlineMaxBytes: 1_000_000 });
+        const png = makePng(2000, 1000);
+        assert.ok(png.byteLength > 1_000_000);
+        files.set("big.png", { data: png, ctime: 1, mtime: 2 });
+        const out: ImageResult = await call("read_attachment", { path: "big.png" });
+        assert.match((out.content[0] as { text: string }).text, /Scaled from 2000×1000 to 1568×784; pass download=true for the original/);
+        assert.equal((out.content[1] as { mimeType: string }).mimeType, "image/jpeg");
+    });
+
+    it("returns a single-use download URL for other files, for download=true, and for images it can't show", async () => {
+        const { call, files, downloadRegistry } = setup();
+        files.set("Docs/r.pdf", { data: new Uint8Array(20), ctime: 1, mtime: 2 });
+        const pdf = await call("read_attachment", { path: "Docs/r.pdf" });
+        assert.match(pdf, /Download URL for Docs\/r.pdf \(20 B, application\/pdf; single use/);
+        assert.match(pdf, /curl -fsS -o /);
+        assert.equal(downloadRegistry.take(downloadToken(pdf))?.path, "Docs/r.pdf");
+
+        files.set("a.png", { data: makePng(2, 2), ctime: 1, mtime: 2 });
+        assert.equal(downloadRegistry.take(downloadToken(await call("read_attachment", { path: "a.png", download: true })))?.path, "a.png");
+
+        files.set("broken.png", { data: new Uint8Array(600), ctime: 1, mtime: 2 });
+        const broken = await call("read_attachment", { path: "broken.png" });
+        assert.match(broken, /can't be shown inline/);
+        assert.equal(downloadRegistry.take(downloadToken(broken))?.path, "broken.png");
+    });
+
+    it("refuses invalid paths, missing files and files over the size limit", async () => {
+        const { call, files } = setup({ allowedExtensions: new Set(["png", "pdf"]) });
+        assert.match(await call("read_attachment", { path: "../secret.png" }), /Invalid/);
+        assert.match(await call("read_attachment", { path: "Notes/a.md" }), /Invalid attachment path/);
+        assert.match(await call("read_attachment", { path: ".obsidian/x.png" }), /Invalid/);
+        assert.match(await call("read_attachment", { path: "clip.mp4" }), /extension must be one of pdf, png/);
+        assert.match(await call("read_attachment", { path: "missing.png" }), /Attachment not found: missing.png/);
+        files.set("big.pdf", { data: new Uint8Array(1001), ctime: 1, mtime: 2 });
+        assert.match(await call("read_attachment", { path: "big.pdf" }), /over the 1000 B limit for reading it here/);
     });
 });
 

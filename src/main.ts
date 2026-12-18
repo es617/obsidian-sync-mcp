@@ -14,6 +14,7 @@ import { parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-
 import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
+import { DownloadRegistry, mountAttachmentDownload } from "./downloads.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
@@ -87,6 +88,9 @@ const ATTACHMENT_MAX_BYTES = parsePositiveInt("ATTACHMENT_MAX_BYTES", 20 * 1024 
 // Inline base64 costs ~1 output token per 2.5 bytes; 32 KB is already ~13k tokens.
 const ATTACHMENT_INLINE_MAX_BYTES = parsePositiveInt("ATTACHMENT_INLINE_MAX_BYTES", 32 * 1024);
 const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SECONDS", 600);
+// Largest image read_attachment returns inline; keeps one result well inside the 8 MB kept for stream resumption.
+const ATTACHMENT_READ_INLINE_MAX_BYTES = parsePositiveInt("ATTACHMENT_READ_INLINE_MAX_BYTES", 1024 * 1024);
+const ATTACHMENT_DOWNLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_DOWNLOAD_TTL_SECONDS", 600);
 // Sessions with no authenticated POST for this long are closed (see session-lifecycle.ts).
 // 0, the default, keeps them until the client sends DELETE.
 const MCP_SESSION_IDLE_TIMEOUT_SECONDS = (() => {
@@ -450,7 +454,7 @@ function startCouchDbWatcher() {
 
 // --- MCP Server ---
 const ATTACHMENT_INSTRUCTIONS = ATTACHMENTS_ENABLED
-    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Then embed the file in a note with ![[path]]."
+    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Then embed the file in a note with ![[path]]. To see an image or get a file's bytes, use read_attachment."
     : "";
 const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
 const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
@@ -541,6 +545,7 @@ registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, 
 
 if (ATTACHMENTS_ENABLED) {
     const uploadRegistry = new UploadRegistry({ ttlMs: ATTACHMENT_UPLOAD_TTL_SECONDS * 1000 });
+    const downloadRegistry = new DownloadRegistry({ ttlMs: ATTACHMENT_DOWNLOAD_TTL_SECONDS * 1000 });
     registerAttachmentTools(server, {
         vault,
         searchIndex,
@@ -550,8 +555,19 @@ if (ATTACHMENTS_ENABLED) {
         allowedExtensions: ATTACHMENT_EXTENSIONS,
         maxBytes: ATTACHMENT_MAX_BYTES,
         base64MaxBytes: ATTACHMENT_INLINE_MAX_BYTES,
+        readInlineMaxBytes: ATTACHMENT_READ_INLINE_MAX_BYTES,
         registry: uploadRegistry,
+        downloadRegistry,
         baseUrl: BASE_URL,
+    });
+    // Mounted under READ_ONLY too, since it only reads. Like uploads, the single-use token in the URL is the credential.
+    mountAttachmentDownload(server.getApp(), {
+        registry: downloadRegistry,
+        vault,
+        maxBytes: ATTACHMENT_MAX_BYTES,
+        onError: (path, err) => {
+            console.error(`Attachment download failed${debugLogging ? ` (${path})` : ""}: ${describeError(err, debugLogging)}`);
+        },
     });
     if (!READ_ONLY) {
         // The route has no other auth: the single-use token in the URL is the credential.
@@ -569,8 +585,8 @@ if (ATTACHMENTS_ENABLED) {
     }
     console.log(
         READ_ONLY
-            ? "Attachments enabled (read-only: get_attachment_metadata only)."
-            : `Attachments enabled: ${ATTACHMENT_WRITE_TOOLS.join(", ")}; uploads up to ${formatBytes(ATTACHMENT_MAX_BYTES)} via ${BASE_URL}/attachments/upload/<token>.`,
+            ? `Attachments enabled (read-only: get_attachment_metadata, list_attachments, read_attachment); downloads via ${BASE_URL}/attachments/download/<token>.`
+            : `Attachments enabled: ${ATTACHMENT_WRITE_TOOLS.join(", ")}, read_attachment; uploads up to ${formatBytes(ATTACHMENT_MAX_BYTES)} via ${BASE_URL}/attachments/upload/<token>, downloads via ${BASE_URL}/attachments/download/<token>.`,
     );
 }
 

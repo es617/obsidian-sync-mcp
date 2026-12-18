@@ -5,7 +5,7 @@ import { watch, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { LocalVault } from "./vault-local.js";
-import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError } from "./vault-backend.js";
+import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, NoteExistsError, NoteNotFoundError } from "./vault-backend.js";
 import { SearchIndex } from "./search.js";
 
 let tmpDir: string;
@@ -486,6 +486,7 @@ describe("attachments", () => {
         assert.deepEqual(new Uint8Array(await readFile(join(tmpDir, "Attachments/a.png"))), bytes);
         const info = await vault.getAttachmentInfo("Attachments/a.png");
         assert.equal(info?.size, bytes.byteLength);
+        assert.deepEqual(await vault.readAttachment("Attachments/a.png"), bytes);
 
         assert.equal(await vault.moveAttachment("Attachments/a.png", "Attachments/sub/b.png"), true);
         assert.equal(await vault.getAttachmentInfo("Attachments/a.png"), null);
@@ -493,6 +494,17 @@ describe("attachments", () => {
 
         assert.equal(await vault.deleteAttachment("Attachments/sub/b.png"), true);
         assert.equal(await vault.getAttachmentInfo("Attachments/sub/b.png"), null);
+    });
+
+    it("reads a file only up to maxBytes, and null when it is missing", async () => {
+        await vault.writeAttachment("Attachments/r.pdf", bytes);
+        assert.deepEqual(await vault.readAttachment("Attachments/r.pdf", { maxBytes: bytes.byteLength }), bytes);
+        await assert.rejects(() => vault.readAttachment("Attachments/r.pdf", { maxBytes: bytes.byteLength - 1 }), AttachmentTooLargeError);
+        assert.equal(await vault.readAttachment("Attachments/missing.pdf"), null);
+        await mkdir(join(tmpDir, "Attachments/dir.png"), { recursive: true });
+        assert.equal(await vault.readAttachment("Attachments/dir.png"), null, "a folder is not a file");
+        await rm(join(tmpDir, "Attachments/dir.png"), { recursive: true });
+        await vault.deleteAttachment("Attachments/r.pdf");
     });
 
     it("is not visible as a note", async () => {
@@ -522,6 +534,8 @@ describe("attachments", () => {
         await assert.rejects(() => vault.writeAttachment(".obsidian/plugins/x/main.js", bytes), /Invalid attachment path/);
         await assert.rejects(() => vault.writeAttachment("../escape.png", bytes), /Invalid attachment path/);
         await assert.rejects(() => vault.moveAttachment("a.png", "a.md"), /Invalid attachment path/);
+        await assert.rejects(() => vault.readAttachment("note.md"), /Invalid attachment path/);
+        await assert.rejects(() => vault.readAttachment("../escape.png"), /Invalid attachment path/);
     });
 
     it("refuses to replace an existing file unless overwrite is set", async () => {
@@ -672,6 +686,8 @@ describe("attachments", () => {
             const listed = (await vault.listAttachments()).map((a) => a.path);
             assert.ok(listed.includes("Attachments/kept.png"), listed.join(", "));
             assert.ok(!listed.some((p) => p.startsWith("leak") || p === "gone.png"), listed.join(", "));
+            await assert.rejects(() => vault.readAttachment("leak.png"), /Path traversal blocked/);
+            await assert.rejects(() => vault.readAttachment("leakdir/inner.png"), /Path traversal blocked/);
         } finally {
             for (const l of ["leak.png", "leakdir", "gone.png"]) await unlink(join(tmpDir, l)).catch(() => {});
             await vault.deleteAttachment("Attachments/kept.png").catch(() => {});
@@ -694,6 +710,7 @@ describe("attachments", () => {
                 await assert.rejects(() => vault.deleteAttachment(link), /Path traversal blocked/, link);
                 await assert.rejects(() => vault.moveAttachment(link, "moved.png"), /Path traversal blocked/, link);
                 await assert.rejects(() => vault.getAttachmentInfo(link), /Path traversal blocked/, link);
+                await assert.rejects(() => vault.readAttachment(link), /Path traversal blocked/, link);
             }
             await assert.rejects(() => vault.moveAttachment("kept-src.png", "tonote.png", { overwrite: true }), /Path traversal blocked/);
             assert.equal(await readFile(join(tmpDir, "Notes/secret.md"), "utf8"), "secret");
@@ -719,6 +736,7 @@ describe("attachments", () => {
             await assert.rejects(() => vault.moveAttachment("target.png", "alias.png", { overwrite: true }), /Refusing to modify a symlink/);
             assert.deepEqual(new Uint8Array(await readFile(join(tmpDir, "target.png"))), bytes);
             assert.equal((await vault.getAttachmentInfo("alias.png"))?.size, bytes.byteLength);
+            assert.deepEqual(await vault.readAttachment("alias.png"), bytes);
         } finally {
             await unlink(join(tmpDir, "alias.png")).catch(() => {});
             await unlink(join(tmpDir, "target.png")).catch(() => {});

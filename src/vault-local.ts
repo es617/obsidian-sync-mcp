@@ -5,7 +5,7 @@ import { glob } from "fs/promises";
 import { parseFrontmatterAndLinks } from "./parse.js";
 import { validateNotePath, isValidNotePath } from "./note-path.js";
 import { validateAttachmentPath, isValidAttachmentPath } from "./attachment-path.js";
-import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions } from "./vault-backend.js";
+import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions, type ReadOptions } from "./vault-backend.js";
 
 // Not defined on Windows, which has no symlinks a non-admin can create anyway.
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
@@ -356,6 +356,23 @@ export class LocalVault implements VaultBackend {
             if (e.code === "ELOOP") throw new Error(`Refusing to modify a symlink: ${path}`);
             return false;
         }
+    }
+
+    async readAttachment(path: string, { maxBytes }: ReadOptions = {}): Promise<Uint8Array | null> {
+        const fullPath = await this.safePath(path, "attachment");
+        let data: Buffer;
+        try {
+            const s = await stat(fullPath);
+            if (!s.isFile()) return null;
+            if (maxBytes !== undefined && s.size > maxBytes) throw new AttachmentTooLargeError(path, s.size, maxBytes);
+            data = await readFile(fullPath);
+        } catch (e) {
+            if (e instanceof AttachmentTooLargeError) throw e;
+            return null;
+        }
+        // The file can grow between the stat and the read.
+        if (maxBytes !== undefined && data.byteLength > maxBytes) throw new AttachmentTooLargeError(path, data.byteLength, maxBytes);
+        return new Uint8Array(data);
     }
 
     async deleteAttachment(path: string): Promise<boolean> {

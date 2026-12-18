@@ -23,6 +23,14 @@ export const SUPPORTED_ATTACHMENT_EXTENSIONS: readonly string[] = [
     "pdf",
 ];
 
+/** Media type of each supported extension, sent when an attachment is read. */
+export const ATTACHMENT_MIME_TYPES: Readonly<Record<string, string>> = {
+    avif: "image/avif", bmp: "image/bmp", gif: "image/gif", jpeg: "image/jpeg", jpg: "image/jpeg", png: "image/png", webp: "image/webp",
+    flac: "audio/flac", m4a: "audio/mp4", mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav", "3gp": "video/3gpp",
+    mkv: "video/x-matroska", mov: "video/quicktime", mp4: "video/mp4", ogv: "video/ogg", webm: "video/webm",
+    pdf: "application/pdf",
+};
+
 /**
  * Parse ATTACHMENT_EXTENSIONS into an allowlist. Unset means every supported
  * extension. The variable can only narrow the list: an unsupported entry is an

@@ -444,7 +444,7 @@ console.log("\n=== Server modes (on E2EE+obfuscated+ID key / NFC) ===");
         const r = await startExpectingFailure(serverEnv(d, { COUCHDB_DATABASE: db, WRITE_FOLDERS: "Raw:creat" }));
         assert.equal(r.code, 1, r.output); assert.match(r.output, /unknown permission 'creat'/);
     });
-    await check("ATTACHMENTS_ENABLED: base64 write, upload URL PUT, list, move, delete; bytes intact on device", async () => {
+    await check("ATTACHMENTS_ENABLED: base64 write, upload URL PUT, list, download URL, move, delete; bytes intact on device", async () => {
         const s = await startServer(serverEnv(d, { COUCHDB_DATABASE: db, ATTACHMENTS_ENABLED: "true" }));
         const dev = await openDevice(db, d);
         try {
@@ -463,6 +463,13 @@ console.log("\n=== Server modes (on E2EE+obfuscated+ID key / NFC) ===");
             clearHandlers();
             const got: any = await dev.get("Attachments/big.pdf" as any);
             assert.ok(Buffer.from(readContent(got) as ArrayBuffer).equals(Buffer.from(big)), "uploaded bytes differ on device");
+            const read = await call(c, "read_attachment", { path: "Attachments/big.pdf" });
+            const down = read.match(/https?:\/\/\S+\/attachments\/download\/[A-Za-z0-9_-]{43}/);
+            assert.ok(down, `no download URL in:\n${read}`);
+            const fetched = await fetch(down[0]);
+            assert.equal(fetched.status, 200);
+            assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(Buffer.from(big)), "downloaded bytes differ");
+            assert.equal((await fetch(down[0])).status, 404, "download URL works once");
             if (d.nfc) {
                 clearHandlers();
                 const g2: any = await dev.get(`Attachments/${NFD}-small.png` as any);

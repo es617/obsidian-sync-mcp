@@ -306,6 +306,10 @@ step("Attachments: encrypted + obfuscated binary round-trip");
     const back = readContent(entry);
     assert.ok(back instanceof ArrayBuffer || ArrayBuffer.isView(back), "binary content");
     assert.ok(Buffer.from(back as ArrayBuffer).equals(Buffer.from(bytes)), "byte-exact round-trip");
+    const read = await reader.readAttachment(ATTACHMENT, { maxBytes: bytes.byteLength });
+    assert.ok(read && Buffer.from(read).equals(Buffer.from(bytes)), "readAttachment returns the bytes, decrypted and joined");
+    assert.equal(await reader.readAttachment("Attachments/missing.png"), null, "readAttachment on a missing file");
+    await assert.rejects(() => reader.readAttachment("Note.md"), /Invalid attachment path/);
 
     // The plaintext path never reaches CouchDB, and every chunk is encrypted.
     const ids = await rawAllDocIds("attachvault");
@@ -388,8 +392,9 @@ step("Attachments/notes: atomic create, move onto itself, case-only rename");
     const origGet = manipTL.get.bind(manipTL);
     manipTL.get = (p: string, metaOnly?: boolean) => { if (!metaOnly) fullGets.push(p); return origGet(p, metaOnly); };
     await assert.rejects(() => v.moveAttachment("A/race.png", "A/big-moved.png", { maxBytes: 100 }), AttachmentTooLargeError);
+    await assert.rejects(() => v.readAttachment("A/race.png", { maxBytes: 100 }), AttachmentTooLargeError);
     manipTL.get = origGet;
-    assert.deepEqual(fullGets, [], "a refused move loads no chunks");
+    assert.deepEqual(fullGets, [], "a refused move or read loads no chunks");
     assert.ok(await v.getAttachmentInfo("A/race.png"), "source kept after a refused move");
     assert.equal(await v.getAttachmentInfo("A/big-moved.png"), null, "nothing written");
 

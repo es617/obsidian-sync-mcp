@@ -6,6 +6,7 @@ import {
     parseAttachmentExtensions,
     attachmentExtension,
     SUPPORTED_ATTACHMENT_EXTENSIONS,
+    ATTACHMENT_MIME_TYPES,
 } from "./attachment-path.js";
 
 describe("validateAttachmentPath", () => {
@@ -31,6 +32,12 @@ describe("validateAttachmentPath", () => {
         const allowed = new Set(["png"]);
         assert.doesNotThrow(() => validateAttachmentPath("a.png", allowed));
         assert.throws(() => validateAttachmentPath("a.pdf", allowed), /extension must be one of png/);
+    });
+});
+
+describe("ATTACHMENT_MIME_TYPES", () => {
+    it("has a media type for exactly the supported extensions", () => {
+        assert.deepEqual(Object.keys(ATTACHMENT_MIME_TYPES).sort(), [...SUPPORTED_ATTACHMENT_EXTENSIONS].sort());
     });
 });
 
