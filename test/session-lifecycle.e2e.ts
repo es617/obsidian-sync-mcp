@@ -452,7 +452,9 @@ async function unauthTouchScenario(port: number): Promise<void> {
         for (let i = 0; i < 12; i++) {
             const r = await fetch(server.url, {
                 method: "POST",
-                headers: { Authorization: "Bearer wrong", "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18", "Mcp-Session-Id": s.sid },
+                // No Authorization header: a wrong Bearer token would trip the
+                // static-token lockout (GHSA-pvcr-c8hh-6qh3) after 5 tries.
+                headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18", "Mcp-Session-Id": s.sid },
                 body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
             });
             await r.text();

@@ -5,6 +5,7 @@ import { watch, readFileSync, statSync } from "fs";
 import { stat } from "fs/promises";
 import { setGlobalLogFunction, LEVEL_INFO } from "octagonal-wheels/common/logger";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
+import { BearerGuard } from "./bearer-guard.js";
 import { SearchIndex } from "./search.js";
 import { applyIndexChange, pruneGhosts } from "./index-sync.js";
 import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.js";
@@ -478,27 +479,39 @@ import type { AuthHandle } from "./auth.js";
 let auth: AuthHandle | null = null;
 
 if (AUTH_TOKEN) {
+    const bearerGuard = new BearerGuard(AUTH_TOKEN);
     serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
         const header = req.headers["authorization"];
-        // Accept static Bearer token (for curl, MCP Inspector, custom agents)
+        // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile), even
+        // while the static token is locked out.
+        if (auth?.validateToken(header)) {
+            sessionReaper?.touch(req.headers["mcp-session-id"]);
+            return { authenticated: true };
+        }
+        // Accept static Bearer token (for curl, MCP Inspector, custom agents),
+        // with the same lockout as the password page (GHSA-pvcr-c8hh-6qh3).
+        // While locked it isn't compared, so a guess learns nothing.
+        // RFC 9728: point clients at the metadata for this endpoint, whose
+        // `resource` is the URL they connected to (BASE_URL/mcp). Antigravity
+        // refuses a resource that doesn't match it (#75). The root document
+        // stays as it was for clients that probe /.well-known directly.
+        const wwwAuthenticate = `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource${MCP_ENDPOINT}"`;
+        const guess = bearerGuard.counts(header, auth?.issuedToken(header) ?? false);
+        const retryAfterMs = bearerGuard.retryAfterMs();
+        if (retryAfterMs > 0 && guess) {
+            // 401, not 429: an OAuth client whose token the server lost then
+            // logs in again (MCP clients re-authorize on a 401 only), and the
+            // right token is answered like any other, so nothing is learned.
+            const seconds = Math.ceil(retryAfterMs / 1000);
+            throw new Response(`Too many failed attempts. Try again in ${seconds} seconds.`, { status: 401, headers: { "Retry-After": String(seconds), "WWW-Authenticate": wwwAuthenticate } });
+        }
         const expected = `Bearer ${AUTH_TOKEN}`;
         if (header && safeEqual(header, expected)) {
             sessionReaper?.touch(req.headers["mcp-session-id"]);
             return { authenticated: true };
         }
-        // Accept OAuth-issued tokens (for Claude Web/Desktop/Mobile)
-        if (auth?.validateToken(header)) {
-            sessionReaper?.touch(req.headers["mcp-session-id"]);
-            return { authenticated: true };
-        }
-        // RFC 9728: point clients at the metadata for this endpoint, whose
-        // `resource` is the URL they connected to (BASE_URL/mcp). Antigravity
-        // refuses a resource that doesn't match it (#75). The root document
-        // stays as it was for clients that probe /.well-known directly.
-        throw new Response("Unauthorized", {
-            status: 401,
-            headers: { "WWW-Authenticate": `Bearer resource_metadata="${BASE_URL}/.well-known/oauth-protected-resource${MCP_ENDPOINT}"` },
-        });
+        if (guess) bearerGuard.fail();
+        throw new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": wwwAuthenticate } });
     };
     console.log("Auth enabled (password-gated OAuth).");
 } else {

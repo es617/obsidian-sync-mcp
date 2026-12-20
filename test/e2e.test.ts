@@ -10,6 +10,7 @@ import { join } from "path";
 import { spawn, type ChildProcess } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { request as httpRequest } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
 
 const PORT = 9877;
 const BASE = `http://localhost:${PORT}/mcp`;
@@ -203,6 +204,76 @@ describe("E2E: BASE_URL with a trailing slash (#75)", () => {
             assert.equal(hint, `${origin}/.well-known/oauth-protected-resource/mcp`);
             const mcpMeta = (await (await fetch(hint)).json()) as any;
             assert.equal(mcpMeta.resource, BASE);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
+describe("E2E: lockout on the static Bearer route (GHSA-pvcr-c8hh-6qh3)", () => {
+    const origin = `http://localhost:${PORT}`;
+    // One guess per request: 401 for a wrong token, 404 (unknown session) for the right one.
+    const probe = (token: string) =>
+        fetch(BASE, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": `Bearer ${token}`, "mcp-session-id": "x" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        });
+
+    async function oauthToken(): Promise<string> {
+        const redirectUri = "https://app.example.com/callback";
+        const verifier = randomBytes(32).toString("base64url");
+        const challenge = createHash("sha256").update(verifier).digest("base64url");
+        const client = (await (await fetch(`${origin}/oauth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ client_name: "e2e", redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+        })).json()) as any;
+        const params = new URLSearchParams({ client_id: client.client_id, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: "S256", state: "s", response_type: "code" });
+        const html = await (await fetch(`${origin}/oauth/authorize?${params}`)).text();
+        const field = (name: string) => new RegExp(`name="${name}"\\s+value="([^"]*)"`).exec(html)![1];
+        const approve = await fetch(`${origin}/oauth/approve`, {
+            method: "POST",
+            redirect: "manual",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ code: field("code"), csrf: field("csrf"), password: AUTH }).toString(),
+        });
+        assert.equal(approve.status, 302);
+        const code = new URL(approve.headers.get("location")!).searchParams.get("code")!;
+        const token = (await (await fetch(`${origin}/oauth/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: client.client_id, code_verifier: verifier, redirect_uri: redirectUri }).toString(),
+        })).json()) as any;
+        return token.access_token;
+    }
+
+    it("locks out password guesses and logs them, while OAuth tokens keep working", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        try {
+            const accessToken = await oauthToken();
+            for (let i = 0; i < 5; i++) assert.equal((await probe(`wrong-${i}`)).status, 401);
+
+            // Locked: 401 with Retry-After, so OAuth clients still re-authorize.
+            const locked = await probe("wrong-5");
+            assert.equal(locked.status, 401);
+            assert.ok(Number(locked.headers.get("retry-after")) > 0);
+            assert.ok(locked.headers.get("www-authenticate")?.includes("resource_metadata="));
+            assert.match(await locked.text(), /Too many failed attempts/);
+            // While locked the password isn't checked: a right guess looks like a wrong one.
+            const right = await probe(AUTH);
+            assert.equal(right.status, 401);
+            assert.ok(Number(right.headers.get("retry-after")) > 0);
+            // A 64-hex value can't match this (non-hex) token: a forgotten OAuth
+            // token, answered 401 so its client logs in again, and not counted.
+            assert.equal((await probe("ab".repeat(32))).status, 401);
+            // An OAuth client is unaffected (404: authenticated, unknown session).
+            assert.equal((await probe(accessToken)).status, 404);
+
+            assert.match(serverLogs, /Auth: failed Bearer attempt 5\b/);
+            assert.match(serverLogs, /Auth: Bearer lockout #1, 5s/);
         } finally {
             await stopServer();
             await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });

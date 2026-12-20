@@ -309,7 +309,7 @@ Every tool response includes an [Obsidian deep link](https://help.obsidian.md/Ex
 
 ## Authentication
 
-Set `MCP_AUTH_TOKEN` to a password to enable authentication:
+Set `MCP_AUTH_TOKEN` to a password to enable authentication. If the server is reachable from the internet, make it long and random (`openssl rand -base64 32`); you type it once per client, and failed attempts are rate limited, not prevented:
 
 ```bash
 MCP_AUTH_TOKEN=mysecretpassword npx obsidian-sync-mcp
@@ -323,7 +323,7 @@ The server includes a self-contained OAuth 2.1 provider. When an agent connects:
 
 The session is shared across all your Claude interfaces (Desktop, Web, Mobile) and persists across server restarts. You'll need to re-enter the password after 14 days of inactivity (configurable via `MCP_REFRESH_DAYS`).
 
-For non-OAuth clients (curl, MCP Inspector, custom agents), you can also pass the token directly as `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+For non-OAuth clients (curl, MCP Inspector, custom agents), you can also pass the token directly as `Authorization: Bearer <MCP_AUTH_TOKEN>`. Wrong tokens there are logged and locked out like wrong passwords on the login page (see [SECURITY.md](SECURITY.md)).
 
 Without `MCP_AUTH_TOKEN`, the server runs without authentication — suitable for local use or behind a private network.
 

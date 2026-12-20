@@ -68,6 +68,8 @@ export function safeEqual(a: string, b: string): boolean {
 
 export interface AuthHandle {
     validateToken: (auth: string | undefined) => boolean;
+    /** Whether the header carries an access token this server issued, even an expired one. */
+    issuedToken: (auth: string | undefined) => boolean;
     saveTokens: () => Promise<void>;
     loadTokens: () => Promise<boolean>;
     cleanup: () => void;
@@ -488,6 +490,17 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                 return false;
             }
             return true;
+        },
+
+        issuedToken(authHeader: string | undefined): boolean {
+            if (!authHeader?.startsWith("Bearer ")) return false;
+            const token = authHeader.slice(7);
+            if (!/^[0-9a-f]{64}$/.test(token)) return false;
+            if (tokens.has(token)) return true;
+            // An expired access token leaves `tokens` but stays on its refresh
+            // record until that refresh token is used or expires.
+            for (const r of refreshTokens.values()) if (r.accessToken === token) return true;
+            return false;
         },
 
         async saveTokens(): Promise<void> {

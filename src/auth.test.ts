@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { createHash, randomBytes } from "crypto";
@@ -8,7 +8,7 @@ function setup(password = "test-password") {
     const app = new Hono();
     const baseUrl = "https://example.com";
     const auth = mountPasswordAuth(app, baseUrl, password);
-    return { app, baseUrl, validateToken: auth.validateToken };
+    return { app, baseUrl, validateToken: auth.validateToken, issuedToken: auth.issuedToken };
 }
 
 function generatePKCE() {
@@ -550,6 +550,31 @@ describe("validateToken", () => {
         const { app, validateToken } = setup();
         const tokens = await completeOAuthFlow(app, "test-password");
         assert.ok(validateToken(`Bearer ${tokens.access_token}`));
+    });
+});
+
+describe("issuedToken", () => {
+    it("recognizes access tokens this server issued, also once expired", async () => {
+        const { app, validateToken, issuedToken } = setup();
+        const tokens = await completeOAuthFlow(app, "test-password");
+        const header = `Bearer ${tokens.access_token}`;
+        assert.ok(issuedToken(header));
+
+        const realNow = Date.now();
+        mock.method(Date, "now", () => realNow + 2 * 3600 * 1000);
+        try {
+            assert.equal(validateToken(header), false, "expired");
+            assert.ok(issuedToken(header), "still recognized while its refresh token lives");
+        } finally {
+            mock.restoreAll();
+        }
+    });
+
+    it("rejects tokens it never issued", () => {
+        const { issuedToken } = setup();
+        assert.equal(issuedToken(`Bearer ${"ab".repeat(32)}`), false);
+        assert.equal(issuedToken("Bearer hunter2"), false);
+        assert.equal(issuedToken(undefined), false);
     });
 });
 
