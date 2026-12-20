@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.3
+
+### Security
+- **Wrong static Bearer tokens are now rate limited and logged** (GHSA-pvcr-c8hh-6qh3). `MCP_AUTH_TOKEN` sent as `Authorization: Bearer` had no lockout, unlike the login page, so a guessable password could be found quickly. It now locks out like the login page, and OAuth clients are unaffected. Use a long random token (`openssl rand -base64 32`) on servers reachable from the internet. Thanks @hugosmoreira.
+
 ## 0.15.2
 
 ### Fixes
