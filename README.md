@@ -431,6 +431,8 @@ WRITE_FOLDERS=Homelab
 
 Agents read `Homelab` and `Projects` and write only in `Homelab`. `Homelab/Keys` and the rest of the vault don't exist for them.
 
+A misspelled `:none` folder hides nothing, and the server can't tell it from one that doesn't exist yet. Listing the folders to show is safer: there a typo hides too much instead of too little.
+
 What a client can still learn:
 
 - The text of visible notes, including links that name a hidden note.
