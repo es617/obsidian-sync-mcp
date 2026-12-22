@@ -3,7 +3,7 @@ import { z } from "zod";
 import { makeDeepLink } from "./deeplink.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
-import { allowedActions, checkWrite, describeFolders, describeWriteScope, type WriteScope } from "./write-scope.js";
+import { allowedActions, checkWrite, describeWriteScope, type WriteScope } from "./write-scope.js";
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
@@ -271,8 +271,6 @@ export function registerTools(
 ) {
     if (readOnly) {
         console.log(`READ_ONLY mode: write tools disabled (${WRITE_TOOLS.join(", ")}).`);
-    } else if (writeFolders) {
-        console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
     }
     const writeScopeNote = describeWriteScope(writeFolders);
     const _addTool = server.addTool.bind(server);

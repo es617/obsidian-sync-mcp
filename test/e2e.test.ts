@@ -1306,3 +1306,48 @@ describe("plugins at startup", () => {
         }
     });
 });
+
+describe("E2E: READ_FOLDERS", () => {
+    async function waitFor(done: () => Promise<boolean>): Promise<void> {
+        for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) if (await done()) return;
+        throw new Error("timed out");
+    }
+
+    it("hides a folder that an earlier run indexed, and follows changes without showing it", async () => {
+        await stopServer();
+        await mkdir(join(vaultDir, "Vaulted"), { recursive: true });
+        await writeFile(join(vaultDir, "Vaulted/hush.md"), "---\ntags: [hushtag]\n---\npersimmon");
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("Vaulted/hush.md"));
+
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", READ_FOLDERS: "/,Vaulted:none" });
+        assert.ok(serverLogs.includes("READ_FOLDERS: reads restricted to /, except Vaulted/."), serverLogs);
+        await writeFile(join(vaultDir, "Vaulted/hush-live.md"), "persimmon");
+        await writeFile(join(vaultDir, "shown.md"), "a marker");
+        await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("shown.md"));
+        for (const [name, args] of [["list_notes", { limit: 1000 }], ["list_folders", {}], ["list_tags", {}], ["search_notes", { terms: ["persimmon"] }]] as const) {
+            assert.doesNotMatch(await callTool(name, args), /hush|vaulted/i, name);
+        }
+        assert.equal(await callTool("read_note", { path: "Vaulted/hush.md" }), "Note not found: Vaulted/hush.md");
+        assert.match(await callTool("write_note", { path: "Vaulted/hush.md", content: "x" }), /^Write access denied/);
+        assert.match(await readFile(join(vaultDir, "Vaulted/hush.md"), "utf-8"), /persimmon/);
+        const listed = await mcpCall("tools/list", {});
+        assert.doesNotMatch(JSON.stringify(listed), /vaulted/i);
+    });
+
+    it("refuses to start on a configuration that can't be meant", async () => {
+        await stopServer();
+        for (const [env, message] of [
+            [{ READ_FOLDERS: "Private:none" }, "READ_FOLDERS hides the whole vault"],
+            [{ READ_FOLDERS: "Private:hide" }, "READ_FOLDERS: unknown permission 'hide'"],
+            [{ READ_FOLDERS: "/,Private:none", WRITE_FOLDERS: "Private" }, "WRITE_FOLDERS: 'Private' is writable but hidden by READ_FOLDERS"],
+        ] as const) {
+            const child = spawn(NODE_BIN, ["dist/main.js"], { env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: vaultDir, ...env }, stdio: "pipe" });
+            let stderr = "";
+            child.stderr?.on("data", (data) => { stderr += data.toString(); });
+            assert.equal(await new Promise((r) => child.on("exit", r)), 1, message);
+            assert.ok(stderr.includes(message), stderr);
+        }
+    });
+});

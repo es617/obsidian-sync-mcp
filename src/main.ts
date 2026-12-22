@@ -10,8 +10,10 @@ import { SearchIndex } from "./search.js";
 import { applyIndexChange, pruneGhosts } from "./index-sync.js";
 import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.js";
 import { readOnlyVault } from "./vault-readonly.js";
+import { readScopedVault } from "./vault-readscope.js";
 import { registerTools } from "./tools.js";
-import { parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
+import { describeFolders, parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
+import { applyReadScope, describeReadScope, isReadable, parseReadFolders, readScopeWarnings, type ReadScope } from "./read-scope.js";
 import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
@@ -63,14 +65,21 @@ try {
     console.error((err as Error).message);
     process.exit(1);
 }
+let READ_FOLDERS: ReadScope;
+// WRITE_FOLDERS as limited by READ_FOLDERS: hidden folders are never writable.
 let WRITE_FOLDERS: WriteScope;
 try {
-    WRITE_FOLDERS = parseWriteFolders(process.env.WRITE_FOLDERS);
+    READ_FOLDERS = parseReadFolders(process.env.READ_FOLDERS);
+    const writeFolders = parseWriteFolders(process.env.WRITE_FOLDERS);
+    WRITE_FOLDERS = applyReadScope(writeFolders, READ_FOLDERS);
+    for (const warning of [...readScopeWarnings(READ_FOLDERS), ...writeScopeWarnings(writeFolders)]) console.warn(warning);
+    if (READ_FOLDERS) console.log(`READ_FOLDERS: ${describeReadScope(READ_FOLDERS)}.`);
+    if (writeFolders && !READ_ONLY) console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
 } catch (err) {
     console.error((err as Error).message);
     process.exit(1);
 }
-for (const warning of writeScopeWarnings(WRITE_FOLDERS)) console.warn(warning);
+const isReadablePath = (path: string) => isReadable(path, READ_FOLDERS);
 
 // Attachments (images, PDFs, audio, video) are opt-in.
 const ATTACHMENTS_ENABLED = process.env.ATTACHMENTS_ENABLED === "true";
@@ -146,8 +155,8 @@ let vault: VaultBackend;
 
 if (VAULT_PATH) {
     const { LocalVault } = await import("./vault-local.js");
-    // The WRITE_FOLDERS check sees requested paths, so writes must not follow symlinks elsewhere.
-    vault = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null });
+    // The folder checks see requested paths, so neither writes nor reads may follow symlinks elsewhere.
+    vault = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null, hideSymlinks: READ_FOLDERS !== null });
     console.log(`Local mode: ${VAULT_PATH}`);
 } else if (COUCHDB_URL) {
     if (!COUCHDB_PASSWORD) {
@@ -172,6 +181,7 @@ if (VAULT_PATH) {
         idDerivationKey: COUCHDB_ID_DERIVATION_KEY,
         caseSensitive: COUCHDB_CASE_SENSITIVE,
         pathNormalization,
+        isReadable: READ_FOLDERS ? isReadablePath : undefined,
     });
     console.log(`Remote mode: ${redactCredentials(COUCHDB_URL)}`);
 } else {
@@ -187,6 +197,9 @@ try {
 }
 console.log("Vault ready.");
 
+// Everything below sees only what READ_FOLDERS shows.
+vault = readScopedVault(vault, READ_FOLDERS);
+
 // READ_ONLY also hides the write tools (see registerTools); wrapping the backend
 // makes any write that bypasses the tools fail too.
 if (READ_ONLY) vault = readOnlyVault(vault);
@@ -198,7 +211,7 @@ const dataDir = join(baseDataDir, vaultId);
 
 // --- Search index ---
 const indexPath = join(dataDir, "search-index.json");
-const searchIndex = new SearchIndex(indexPath, COUCHDB_PASSPHRASE);
+const searchIndex = new SearchIndex(indexPath, COUCHDB_PASSPHRASE, isReadablePath);
 
 // Load persisted metadata from disk
 await searchIndex.loadFromDisk();
@@ -215,6 +228,9 @@ if (debugLogging) {
 // path-obfuscated vault until the full rebuild finishes.)
 if (searchIndex.size > 0 && searchIndex.contentCount < searchIndex.size) {
     console.log(`Persisted metadata for ${searchIndex.size} notes has no text; re-reading note bodies from the start so search_notes covers every note (metadata stays serveable meanwhile).`);
+    searchIndex.since = "0";
+} else if (searchIndex.size === 0) {
+    // Nothing indexed: resuming mid-feed would miss notes that READ_FOLDERS hid when the sequence was saved.
     searchIndex.since = "0";
 }
 

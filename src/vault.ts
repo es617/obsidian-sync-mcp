@@ -130,6 +130,11 @@ export interface VaultConfig {
      */
     caseSensitive?: boolean;
     /**
+     * READ_FOLDERS: files it rejects are skipped by the change feeds before
+     * their contents are loaded and decrypted. Default: every file.
+     */
+    isReadable?: (path: string) => boolean;
+    /**
      * COUCHDB_PATH_NORMALIZATION: "auto" (default) follows the database and
      * picks NFC for an empty one; "nfc" / "legacy" force a choice for an empty
      * database and must match an existing one.
@@ -350,8 +355,13 @@ export class Vault implements VaultBackend {
         await manipulator.close();
     }
 
-    private static mdFilter(meta: any): boolean {
-        return isValidNotePath(meta.path ?? "");
+    private isReadable(path: string): boolean {
+        return this.config.isReadable?.(path) ?? true;
+    }
+
+    private mdFilter(meta: any): boolean {
+        const path = meta.path ?? "";
+        return isValidNotePath(path) && this.isReadable(path);
     }
 
     private static docToChange(doc: any, callback: (path: string, content: string | null, mtime?: number, seq?: string | number) => void, seq?: string | number) {
@@ -400,6 +410,8 @@ export class Vault implements VaultBackend {
                         continue;
                     }
                 }
+                // Hidden by READ_FOLDERS: never load the body.
+                if (!this.isReadable(path)) continue;
                 // Attachments are reported from the metadata doc alone: size and
                 // mtime are on it, so no chunk is ever fetched for them.
                 if (onAttachment && isValidAttachmentPath(path)) {
@@ -449,7 +461,7 @@ export class Vault implements VaultBackend {
         // bytes are never fetched.
         const filter = (meta: any): boolean => {
             if (onAttachment) this.reportAttachment(meta, onAttachment);
-            return Vault.mdFilter(meta);
+            return this.mdFilter(meta);
         };
         this.manipulator.beginWatch(
             (doc, seq) => Vault.docToChange(doc, callback, seq),
@@ -459,7 +471,7 @@ export class Vault implements VaultBackend {
 
     private reportAttachment(meta: any, onAttachment: AttachmentChangeCallback): void {
         const emit = (path: string) => {
-            if (!isValidAttachmentPath(path)) return;
+            if (!isValidAttachmentPath(path) || !this.isReadable(path)) return;
             onAttachment(path, meta.deleted ? null : { size: meta.size ?? 0, mtime: meta.mtime ?? 0 });
         };
         const path = meta.path ?? "";

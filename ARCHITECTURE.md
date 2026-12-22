@@ -126,6 +126,15 @@ interface VaultBackend {
 - `watchChanges()` uses `beginWatch` for live `_changes` feed
 - Shared `docToChange()` and `mdFilter()` helpers for both catch-up and live watch
 
+### Folder scopes (`src/read-scope.ts`, `src/vault-readscope.ts`, `src/write-scope.ts`)
+`READ_FOLDERS` is enforced where paths enter, so tools don't check it themselves:
+- `readScopedVault()` wraps the backend: hidden paths read as absent, and writes to them throw
+- `SearchIndex` drops hidden paths in `loadFromDisk()`, `update()` and `updateAttachment()`, so everything computed from the index covers visible files only
+- `Vault` gets the same predicate (`isReadable`) and skips hidden files in the change feeds before `getByMeta` loads their chunks
+- `applyReadScope()` merges both variables into one `WriteScope`, so the write tools' existing `checkWrite` also refuses hidden paths, before looking whether the file exists
+
+A new tool that goes through the vault and the index is covered; `read-scope-leak.test.ts` fails until it has calls there.
+
 ## Authentication (`src/auth.ts`)
 
 Self-contained OAuth 2.1 provider with PKCE:

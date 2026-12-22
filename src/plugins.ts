@@ -13,7 +13,7 @@
  * plugin adds tools with `ctx.addTool` (same shape as a built-in FastMCP
  * tool) during setup only, never under a built-in tool's name, and reaches
  * the vault only through `ctx.vault`, whose writes go through the built-in
- * tools' own write paths in tools.ts (READ_ONLY, WRITE_FOLDERS with its
+ * tools' own write paths in tools.ts (READ_ONLY, READ_FOLDERS, WRITE_FOLDERS with its
  * create / update / delete permissions, the same answers, the search index
  * kept current).
  *

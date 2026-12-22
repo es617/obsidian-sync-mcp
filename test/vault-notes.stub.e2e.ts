@@ -813,3 +813,46 @@ describe("Creates hold against other writers (stubbed manipulator)", () => {
         assert.equal(textOf("img/a.jpg"), "ours");
     });
 });
+
+describe("Change feeds skip what isReadable rejects before loading it (stubbed manipulator)", () => {
+    /** A vault whose feed holds these paths; `loaded` lists the documents whose bodies were fetched. */
+    function feedVault(paths: string[]) {
+        const loaded: string[] = [];
+        const metas = paths.map((path) => ({ _id: path.toLowerCase(), path, type: "plain", size: 1, mtime: 1 }));
+        let filter: (meta: any) => boolean = () => true;
+        const vault = new Vault({ couchdbUrl: "http://stub", couchdbUser: "u", couchdbPassword: "p", database: "d", isReadable: (p) => !p.startsWith("Private/") });
+        (vault as any).manipulator = {
+            liveSyncLocalDB: {
+                localDatabase: { changes: async () => ({ results: metas.map((doc) => ({ doc })), last_seq: 9 }) },
+                clearCaches: () => {},
+            },
+            getByMeta: async (meta: any) => {
+                loaded.push(meta.path);
+                // A body that can't be decrypted: counted for a visible note, not even noticed for a hidden one.
+                if (meta.path.includes("broken")) throw new Error("undecryptable");
+                return { ...meta, data: ["text"] };
+            },
+            beginWatch: (_callback: unknown, interested: (meta: any) => boolean) => { filter = interested; },
+        };
+        return { vault, loaded, metas, interested: (meta: any) => filter(meta) };
+    }
+    const PATHS = ["Public/a.md", "Private/secret.md", "Private/broken.md", "Public/pic.png", "Private/shot.png"];
+
+    it("catchUp: hidden bodies are never fetched, reported or counted as unreadable", async () => {
+        const { vault, loaded } = feedVault(PATHS);
+        const seen: string[] = [];
+        const stats = { unreadable: 0 };
+        await vault.catchUp("0", (path) => seen.push(path), undefined, stats, (path) => seen.push(path));
+        assert.deepEqual(loaded, ["Public/a.md"]);
+        assert.deepEqual(seen, ["Public/a.md", "Public/pic.png"]);
+        assert.equal(stats.unreadable, 0);
+    });
+
+    it("watchChanges: the filter that runs before a body is loaded rejects hidden files", () => {
+        const { vault, metas, interested } = feedVault(PATHS);
+        const attachments: string[] = [];
+        vault.watchChanges(() => {}, (path) => attachments.push(path));
+        assert.deepEqual(metas.filter(interested).map((m) => m.path), ["Public/a.md"]);
+        assert.deepEqual(attachments, ["Public/pic.png"]);
+    });
+});

@@ -859,7 +859,7 @@ describe("refuseSymlinkWrites (set when WRITE_FOLDERS is)", () => {
 
     it("on: writes, edits, deletes and moves through a file or folder symlink are refused", async () => {
         const strict = new LocalVault(root, { refuseSymlinkWrites: true });
-        const refused = /through a symlink while WRITE_FOLDERS is set/;
+        const refused = /through a symlink while WRITE_FOLDERS or READ_FOLDERS is set/;
         await assert.rejects(() => strict.writeNote("MCP/alias.md", "TAMPERED"), refused);
         await assert.rejects(() => strict.writeNote("MCP/alias.md", "TAMPERED", { mode: "update" }), refused);
         await assert.rejects(() => strict.writeNote("MCP/rawdir/a.md", "TAMPERED"), refused);
