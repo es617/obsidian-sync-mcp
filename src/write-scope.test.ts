@@ -122,6 +122,10 @@ test("a case variant can't escape a restricted folder", () => {
     // Unicode: an NFD-spelled folder name matches its NFC form.
     const accented = parseWriteFolders("/,Café:create");
     assert.deepEqual(allowed("café/a.md", accented), ["create"]);
+    // Capital sharp s: LiveSync and APFS treat Straẞe/ and Straße/ as one folder.
+    const sharp = parseWriteFolders("/,Straße:create");
+    assert.deepEqual(allowed("Straẞe/a.md", sharp), ["create"]);
+    assert.deepEqual(allowed("STRASSE/a.md", sharp), ["create"]);
 });
 
 test("checkWrite: null when allowed, a reason when not", () => {

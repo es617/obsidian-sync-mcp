@@ -111,12 +111,14 @@ function mostSpecific(rules: readonly WriteRule[], path: string, key: (s: string
 
 /**
  * Fold a path the way case-insensitive targets compare it: NFC, then case
- * (upper-then-lower, so pairs like 'ſ'/'s' meet), and without the trailing dots
- * and spaces Windows strips from each name.
+ * (lower-upper-lower, so pairs like 'ſ'/'s' and 'ẞ'/'ß' meet: 'ẞ' has no
+ * upper case of its own, so upper-then-lower alone keeps it apart from 'ß'),
+ * and without the trailing dots and spaces Windows strips from each name.
  */
 function fold(s: string): string {
     return s
         .normalize("NFC")
+        .toLowerCase()
         .toUpperCase()
         .toLowerCase()
         .split("/")
