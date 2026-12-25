@@ -99,9 +99,13 @@ export class SearchIndex {
     private persistPath: string | null;
     private passphrase: string | null;
 
-    constructor(persistPath?: string, passphrase?: string) {
+    /** Whether a file may be indexed at all (READ_FOLDERS). Checked wherever a path enters the index. */
+    private isReadable: (path: string) => boolean;
+
+    constructor(persistPath?: string, passphrase?: string, isReadable: (path: string) => boolean = () => true) {
         this.persistPath = persistPath ?? null;
         this.passphrase = passphrase ?? null;
+        this.isReadable = isReadable;
     }
 
     /** Load metadata from disk. */
@@ -116,17 +120,21 @@ export class SearchIndex {
             // Keys a newer path check refuses (e.g. Windows-style 'sub\x.md'
             // saved before backslashes were refused) are dropped: listings and
             // the startup prune never see them, so they would stay as ghosts.
+            // So are files READ_FOLDERS hides now but didn't when they were saved.
+            const isNote = (path: string) => isValidNotePath(path) && this.isReadable(path);
+            const saved = [data.mtimes, data.tags, data.links, data.hashes, data.titles, data.attachments];
+            const hadHidden = saved.some((entries) => Object.keys(entries ?? {}).some((p) => !this.isReadable(p)));
             for (const [path, mtime] of Object.entries(data.mtimes ?? {})) {
-                if (!isValidNotePath(path)) continue;
+                if (!isNote(path)) continue;
                 this.mtimes.set(path, mtime as number);
                 this.knownPaths.add(path);
             }
             for (const [path, t] of Object.entries(data.tags ?? {})) {
-                if (!isValidNotePath(path)) continue;
+                if (!isNote(path)) continue;
                 this.tags.set(path, t as string[]);
             }
             for (const [path, l] of Object.entries(data.links ?? {})) {
-                if (!isValidNotePath(path)) continue;
+                if (!isNote(path)) continue;
                 const targets = l as string[];
                 this.links.set(path, targets);
                 for (const target of targets) {
@@ -138,16 +146,18 @@ export class SearchIndex {
             // Hashes and titles from another parser version are dropped, so
             // those notes are parsed again by the startup rebuild.
             if (data.parser === PARSER_VERSION) {
-                for (const [path, h] of Object.entries(data.hashes ?? {})) if (isValidNotePath(path)) this.hashes.set(path, h as string);
-                for (const [path, t] of Object.entries(data.titles ?? {})) if (isValidNotePath(path)) this.titles.set(path, t as string);
+                for (const [path, h] of Object.entries(data.hashes ?? {})) if (isNote(path)) this.hashes.set(path, h as string);
+                for (const [path, t] of Object.entries(data.titles ?? {})) if (isNote(path)) this.titles.set(path, t as string);
             }
             for (const [path, v] of Object.entries(data.attachments ?? {})) {
-                if (!isValidAttachmentPath(path)) continue;
+                if (!isValidAttachmentPath(path) || !this.isReadable(path)) continue;
                 const [size, mtime] = v as [number, number];
                 this.attachments.set(path, { size, mtime });
             }
             if (data.since) this._since = data.since;
             console.log(`Search metadata loaded from disk (${this.knownPaths.size} notes, ${this.attachments.size} attachments, since: ${this._since ? "yes" : "none"}).`);
+            // Don't leave the hidden files' metadata on disk until the next save.
+            if (hadHidden) await this.saveToDisk();
             return this.knownPaths.size > 0;
         } catch {
             return false;
@@ -194,6 +204,7 @@ export class SearchIndex {
      * and the note isn't parsed again.
      */
     update(path: string, content: string, mtime?: number): void {
+        if (!this.isReadable(path)) return;
         if (mtime !== undefined && this.content.has(path) && mtime <= (this.mtimes.get(path) ?? -Infinity)) return;
         const hash = createHash("sha1").update(content).digest("base64");
         const unchanged = this.knownPaths.has(path) && this.hashes.get(path) === hash;
@@ -388,6 +399,7 @@ export class SearchIndex {
 
     /** Record or update an attachment's size and mtime. */
     updateAttachment(path: string, size: number, mtime: number): void {
+        if (!this.isReadable(path)) return;
         this.attachments.set(path, { size, mtime });
     }
 
@@ -398,7 +410,7 @@ export class SearchIndex {
     /** Replace every attachment entry (local mode's startup scan). */
     replaceAttachments(entries: Iterable<{ path: string; size: number; mtime: number }>): void {
         this.attachments.clear();
-        for (const e of entries) this.attachments.set(e.path, { size: e.size, mtime: e.mtime });
+        for (const e of entries) this.updateAttachment(e.path, e.size, e.mtime);
     }
 
     clearAttachments(): void {

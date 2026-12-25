@@ -19,6 +19,7 @@ export function readOnlyVault(inner: VaultBackend): VaultBackend {
     return {
         init: () => inner.init(),
         close: () => inner.close(),
+        isReadable: inner.isReadable?.bind(inner),
         readNote: (path) => inner.readNote(path),
         readNoteRevision: inner.readNoteRevision?.bind(inner),
         getMetadata: (path) => inner.getMetadata(path),
