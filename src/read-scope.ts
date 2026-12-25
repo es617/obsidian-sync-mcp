@@ -12,10 +12,13 @@
 //   - SearchIndex never takes a hidden path in, neither from the vault nor from
 //     its persisted file, so listings, tags, counts, backlinks and search are
 //     built from visible files only;
-//   - applyReadScope folds the hidden folders into the write rules, so write
-//     tools refuse before looking whether the file exists.
+//   - the write tools ask refuseWrite (vault-readscope.ts), which checks
+//     WRITE_FOLDERS and then whether the vault shows the path, before looking
+//     whether the file exists.
+//
+// The two variables are checked separately: a write needs both to allow it.
 
-import { governingRules, NO_ACCESS, parseFolderEntries, allowedActions, type WriteRule, type WriteScope } from "./write-scope.js";
+import { folderWithin, governingRules, normalizePath, NO_ACCESS, parseFolderEntries, type WriteScope } from "./write-scope.js";
 
 export interface ReadRule {
     /** Vault-relative folder without leading/trailing slashes; "" is the vault root. */
@@ -62,29 +65,43 @@ export function isReadable(path: string, scope: ReadScope): boolean {
     return !!rules?.exact?.visible && !!rules.folded?.visible;
 }
 
-/** A stand-in for any file directly in `folder`. */
-const fileIn = (folder: string) => (folder === "" ? "x" : `${folder}/x`);
+/**
+ * Whether anything in `folder` or below it could be visible. When not, a
+ * listing can answer without touching the folder, so how long it takes doesn't
+ * tell what is in there.
+ */
+export function showsFolder(folder: string, scope: ReadScope): boolean {
+    if (scope === null) return true;
+    if (typeof folder !== "string") return false;
+    const normalized = normalizePath(folder)?.replace(/\/+$/, "");
+    if (normalized === undefined) return false;
+    const inside = (sub: string) => isReadable([normalized, sub, "x"].filter(Boolean).join("/"), scope);
+    if (inside("")) return true;
+    // Hidden itself, but a more specific entry may show a folder in it. It is
+    // tried below `folder` as spelled here, since that is how a listing names it.
+    const depth = normalized === "" ? 0 : normalized.split("/").length;
+    return scope.some((r) => r.visible && folderWithin(r.folder, normalized) && inside(r.folder.split("/").slice(depth).join("/")));
+}
+
+/** Like showsFolder, for the folder in any spelling. May say yes too often, never no wrongly. */
+function showsAnySpelling(folder: string, scope: readonly ReadRule[]): boolean {
+    return !!governingRules(`${folder}/x`, scope)?.folded?.visible || scope.some((r) => r.visible && folderWithin(r.folder, folder));
+}
 
 /**
- * WRITE_FOLDERS as limited by READ_FOLDERS: what is hidden is never writable,
- * also when WRITE_FOLDERS is unset. The result has a rule for every folder
- * either variable names (and the root), so the most specific one carries both
- * answers. Throws when a WRITE_FOLDERS entry can never apply because
- * everything in it is hidden.
+ * The WRITE_FOLDERS rules clients may be told about: without the 'none' ones
+ * that only cover hidden files, whose folder would otherwise be named in tool
+ * descriptions. That changes no permission, since hidden files are never
+ * writable. A rule also restricts case variants of its folder, so it stays if
+ * any of those is visible. Throws when an entry grants something but nothing
+ * in it is readable: it can't apply.
  */
-export function applyReadScope(write: WriteScope, read: ReadScope): WriteScope {
-    if (read === null) return write;
-    for (const rule of write ?? []) {
-        if (rule.allow.size === 0 || isReadable(fileIn(rule.folder), read)) continue;
-        // Partly readable, e.g. WRITE_FOLDERS=/ with READ_FOLDERS=Homelab. Spelled alike: a case variant never matches.
-        if (read.some((r) => r.visible && (rule.folder === "" || r.folder.startsWith(rule.folder + "/")))) continue;
+export function visibleWriteRules(write: WriteScope, read: ReadScope): WriteScope {
+    if (write === null || read === null) return write;
+    return write.filter((rule) => {
+        if (rule.allow.size === 0) return showsAnySpelling(rule.folder, read);
+        if (showsFolder(rule.folder, read)) return true;
         throw new Error(`WRITE_FOLDERS: '${rule.folder || "/"}' is writable but hidden by READ_FOLDERS. Agents can only write where they can read; spell the folder the same way in both.`);
-    }
-    const folders = new Set(["", ...read.map((r) => r.folder), ...(write ?? []).map((r) => r.folder)]);
-    return [...folders].map((folder): WriteRule => {
-        const file = fileIn(folder);
-        if (!isReadable(file, read)) return { folder, allow: new Set(), hidden: true };
-        return { folder, allow: allowedActions(file, write) };
     });
 }
 

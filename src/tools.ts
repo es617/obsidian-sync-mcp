@@ -4,6 +4,7 @@ import { makeDeepLink } from "./deeplink.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
 import { allowedActions, checkWrite, describeWriteScope, type WriteScope } from "./write-scope.js";
+import { refuseWrite } from "./vault-readscope.js";
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
@@ -82,11 +83,12 @@ export type WriteMode = "upsert" | "create" | "update";
  * refusal to show. Whether it creates or updates depends on the note existing,
  * so the backend decides in the same step as the write.
  */
-function chooseWriteMode(path: string, writeFolders: WriteScope): { mode: WriteMode } | { denied: string } {
+function chooseWriteMode(vault: VaultBackend, path: string, writeFolders: WriteScope): { mode: WriteMode } | { denied: string } {
     const allow = allowedActions(path, writeFolders);
     const canCreate = allow.has("create");
     const canUpdate = allow.has("update");
-    if (!canCreate && !canUpdate) return { denied: checkWrite(path, "create", writeFolders)! };
+    const denied = refuseWrite(vault, path, canCreate || !canUpdate ? "create" : "update", writeFolders);
+    if (denied) return { denied };
     return { mode: canCreate && canUpdate ? "upsert" : canCreate ? "create" : "update" };
 }
 
@@ -107,11 +109,11 @@ export async function writeNoteChecked(
 ): Promise<string | null> {
     let mode: WriteMode;
     if (createOnly) {
-        const denied = checkWrite(path, "create", writeFolders);
+        const denied = refuseWrite(vault, path, "create", writeFolders);
         if (denied) return denied;
         mode = "create";
     } else {
-        const choice = chooseWriteMode(path, writeFolders);
+        const choice = chooseWriteMode(vault, path, writeFolders);
         if ("denied" in choice) return choice.denied;
         mode = choice.mode;
     }
@@ -160,7 +162,7 @@ export async function editNoteChecked(
     apply: (content: string) => string,
     expectedRevision?: string,
 ): Promise<Refused | { content: string; revision?: string }> {
-    const denied = checkWrite(path, "update", writeFolders);
+    const denied = refuseWrite(vault, path, "update", writeFolders);
     if (denied) return { refused: denied };
     if (vault.updateNote) {
         try {
@@ -203,7 +205,7 @@ export async function editNoteChecked(
 
 /** delete_note's write path, shared with plugins. Returns null when deleted, else the answer to give. */
 export async function deleteNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, path: string): Promise<string | null> {
-    const denied = checkWrite(path, "delete", writeFolders);
+    const denied = refuseWrite(vault, path, "delete", writeFolders);
     if (denied) return denied;
     // The sync layer reports success even when nothing existed at the
     // path, so "Deleted" would claim a cleanup that never happened.
@@ -218,7 +220,7 @@ export async function deleteNoteChecked(vault: VaultBackend, searchIndex: Search
 /** move_note's write path, shared with plugins. Returns null when moved, else the answer to give. */
 export async function moveNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, from: string, to: string): Promise<string | null> {
     // A move deletes at the source and creates at the destination.
-    const denied = checkWrite(from, "delete", writeFolders) ?? checkWrite(to, "create", writeFolders);
+    const denied = refuseWrite(vault, from, "delete", writeFolders) ?? refuseWrite(vault, to, "create", writeFolders);
     if (denied) return denied;
     const content = await vault.readNote(from);
     let ok: boolean;
@@ -318,7 +320,7 @@ export function registerTools(
         execute: async ({ path, content, expected_revision }) => {
             if (expected_revision !== undefined) {
                 // A revision names an existing note, so this is an update.
-                const denied = checkWrite(path, "update", writeFolders);
+                const denied = refuseWrite(vault, path, "update", writeFolders);
                 if (denied) return denied;
                 if (!vault.updateNote) return NO_REVISIONS_MESSAGE;
                 try {

@@ -4,7 +4,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, unlink, readFile } from "fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, unlink, readFile, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawn, type ChildProcess } from "child_process";
@@ -799,7 +799,6 @@ describe("E2E: WRITE_FOLDERS permissions", () => {
     });
 
     it("refuses writes through a symlink while WRITE_FOLDERS is set", async () => {
-        const { symlink } = await import("fs/promises");
         await mkdir(join(vaultDir, "Raw"), { recursive: true });
         await mkdir(join(vaultDir, "MCP"), { recursive: true });
         await writeFile(join(vaultDir, "Raw/linked.md"), "original");
@@ -1321,8 +1320,11 @@ describe("E2E: READ_FOLDERS", () => {
         await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("Vaulted/hush.md"));
 
         await stopServer();
+        const saved = Number([...serverLogs.matchAll(/Search index saved to disk \((\d+) notes/g)].at(-1)![1]);
         await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", READ_FOLDERS: "/,Vaulted:none" });
         assert.ok(serverLogs.includes("READ_FOLDERS: reads restricted to /, except Vaulted/."), serverLogs);
+        // Dropped while loading, not only by the rebuild after it: the saved metadata is served meanwhile.
+        assert.ok(serverLogs.includes(`Search metadata loaded from disk (${saved - 1} notes`), `${saved} saved before; ${serverLogs}`);
         await writeFile(join(vaultDir, "Vaulted/hush-live.md"), "persimmon");
         await writeFile(join(vaultDir, "shown.md"), "a marker");
         await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("shown.md"));
@@ -1336,6 +1338,21 @@ describe("E2E: READ_FOLDERS", () => {
         assert.doesNotMatch(JSON.stringify(listed), /vaulted/i);
     });
 
+    it("shows and writes nothing through a symlink, and warns about one in the list", async () => {
+        await stopServer();
+        await symlink("Vaulted", join(vaultDir, "Linked"));
+        try {
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", READ_FOLDERS: "/,Linked,none,Vaulted:none" });
+            assert.match(serverLogs, /READ_FOLDERS: 'Linked' is reached through a symlink, so nothing in it is shown/);
+            assert.match(serverLogs, /READ_FOLDERS: 'none' is read as a readable folder named 'none\/'/);
+            assert.equal(await callTool("read_note", { path: "Linked/hush.md" }), "Note not found: Linked/hush.md");
+            assert.match(await callTool("write_note", { path: "Linked/hush.md", content: "x" }), /Write access denied: 'Linked\/hush\.md' is not in a writable folder/);
+            assert.match(await readFile(join(vaultDir, "Vaulted/hush.md"), "utf-8"), /persimmon/);
+        } finally {
+            await rm(join(vaultDir, "Linked"), { force: true });
+        }
+    });
+
     it("refuses to start on a configuration that can't be meant", async () => {
         await stopServer();
         for (const [env, message] of [
@@ -1346,7 +1363,11 @@ describe("E2E: READ_FOLDERS", () => {
             const child = spawn(NODE_BIN, ["dist/main.js"], { env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: vaultDir, ...env }, stdio: "pipe" });
             let stderr = "";
             child.stderr?.on("data", (data) => { stderr += data.toString(); });
-            assert.equal(await new Promise((r) => child.on("exit", r)), 1, message);
+            // A server that starts after all would never exit: stop it, so the test fails instead of hanging.
+            const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+            const code = await new Promise((r) => child.on("exit", r));
+            clearTimeout(timer);
+            assert.equal(code, 1, message);
             assert.ok(stderr.includes(message), stderr);
         }
     });

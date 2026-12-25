@@ -13,7 +13,7 @@ import { readOnlyVault } from "./vault-readonly.js";
 import { readScopedVault } from "./vault-readscope.js";
 import { registerTools } from "./tools.js";
 import { describeFolders, parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
-import { applyReadScope, describeReadScope, isReadable, parseReadFolders, readScopeWarnings, type ReadScope } from "./read-scope.js";
+import { describeReadScope, isReadable, parseReadFolders, readScopeWarnings, visibleWriteRules, type ReadScope } from "./read-scope.js";
 import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
@@ -66,12 +66,11 @@ try {
     process.exit(1);
 }
 let READ_FOLDERS: ReadScope;
-// WRITE_FOLDERS as limited by READ_FOLDERS: hidden folders are never writable.
 let WRITE_FOLDERS: WriteScope;
 try {
     READ_FOLDERS = parseReadFolders(process.env.READ_FOLDERS);
     const writeFolders = parseWriteFolders(process.env.WRITE_FOLDERS);
-    WRITE_FOLDERS = applyReadScope(writeFolders, READ_FOLDERS);
+    WRITE_FOLDERS = visibleWriteRules(writeFolders, READ_FOLDERS);
     for (const warning of [...readScopeWarnings(READ_FOLDERS), ...writeScopeWarnings(writeFolders)]) console.warn(warning);
     if (READ_FOLDERS) console.log(`READ_FOLDERS: ${describeReadScope(READ_FOLDERS)}.`);
     if (writeFolders && !READ_ONLY) console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
@@ -156,7 +155,11 @@ let vault: VaultBackend;
 if (VAULT_PATH) {
     const { LocalVault } = await import("./vault-local.js");
     // The folder checks see requested paths, so neither writes nor reads may follow symlinks elsewhere.
-    vault = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null, hideSymlinks: READ_FOLDERS !== null });
+    const local = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null || READ_FOLDERS !== null, hideSymlinks: READ_FOLDERS !== null, isReadable: isReadablePath });
+    for (const { folder, visible } of READ_FOLDERS ?? []) {
+        if (visible && (await local.crossesSymlink(folder))) console.warn(`READ_FOLDERS: '${folder}' is reached through a symlink, so nothing in it is shown. List the folder it leads to, if that is in the vault.`);
+    }
+    vault = local;
     console.log(`Local mode: ${VAULT_PATH}`);
 } else if (COUCHDB_URL) {
     if (!COUCHDB_PASSWORD) {

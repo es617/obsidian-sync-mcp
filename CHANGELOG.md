@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist, are left out of listings, search, tags, backlinks and counts, and can't be written. Unset, the whole vault stays readable (#91).
+
+### Changed
+- `WRITE_FOLDERS` accepts `none` for a read-only folder inside a writable one (`/,Archive:none`), warns about a folder named `none`, and refuses an entry with more than one `:`, which could never match.
+- `WRITE_FOLDERS` compares folder names as matched when it looks for the most specific entry. Only entries whose length changes when case or trailing dots and spaces are ignored are affected: the less specific one could win.
+- `WRITE_FOLDERS` recognizes more spellings of accented letters as the same folder (some Greek letters with two accents were missed).
+
 ## 0.15.3
 
 ### Security

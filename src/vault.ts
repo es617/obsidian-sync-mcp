@@ -355,13 +355,13 @@ export class Vault implements VaultBackend {
         await manipulator.close();
     }
 
-    private isReadable(path: string): boolean {
+    private isShown(path: string): boolean {
         return this.config.isReadable?.(path) ?? true;
     }
 
     private mdFilter(meta: any): boolean {
         const path = meta.path ?? "";
-        return isValidNotePath(path) && this.isReadable(path);
+        return isValidNotePath(path) && this.isShown(path);
     }
 
     private static docToChange(doc: any, callback: (path: string, content: string | null, mtime?: number, seq?: string | number) => void, seq?: string | number) {
@@ -411,7 +411,7 @@ export class Vault implements VaultBackend {
                     }
                 }
                 // Hidden by READ_FOLDERS: never load the body.
-                if (!this.isReadable(path)) continue;
+                if (!this.isShown(path)) continue;
                 // Attachments are reported from the metadata doc alone: size and
                 // mtime are on it, so no chunk is ever fetched for them.
                 if (onAttachment && isValidAttachmentPath(path)) {
@@ -471,7 +471,7 @@ export class Vault implements VaultBackend {
 
     private reportAttachment(meta: any, onAttachment: AttachmentChangeCallback): void {
         const emit = (path: string) => {
-            if (!isValidAttachmentPath(path) || !this.isReadable(path)) return;
+            if (!isValidAttachmentPath(path) || !this.isShown(path)) return;
             onAttachment(path, meta.deleted ? null : { size: meta.size ?? 0, mtime: meta.mtime ?? 0 });
         };
         const path = meta.path ?? "";

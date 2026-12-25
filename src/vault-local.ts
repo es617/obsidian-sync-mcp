@@ -5,7 +5,7 @@ import { glob } from "fs/promises";
 import { parseFrontmatterAndLinks } from "./parse.js";
 import { validateNotePath, isValidNotePath } from "./note-path.js";
 import { validateAttachmentPath, isValidAttachmentPath } from "./attachment-path.js";
-import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions } from "./vault-backend.js";
+import { hiddenWriteMessage, AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions } from "./vault-backend.js";
 
 // Not defined on Windows, which has no symlinks a non-admin can create anyway.
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
@@ -18,6 +18,7 @@ export class LocalVault implements VaultBackend {
 
     private refuseSymlinkWrites: boolean;
     private hideSymlinks: boolean;
+    private isShown: (path: string) => boolean;
 
     /**
      * `refuseSymlinkWrites`: refuse to write, delete or move through a symlink
@@ -28,11 +29,15 @@ export class LocalVault implements VaultBackend {
      * `hideSymlinks`: treat anything reached through a symlink as absent, in
      * reads and listings. Set when READ_FOLDERS is, for the same reason:
      * Public/alias -> Private would otherwise show a hidden folder.
+     *
+     * `isReadable`: listings skip what it rejects before any further file
+     * access. Hiding files is readScopedVault's job; this saves the work.
      */
-    constructor(vaultPath: string, { refuseSymlinkWrites = false, hideSymlinks = false }: { refuseSymlinkWrites?: boolean; hideSymlinks?: boolean } = {}) {
+    constructor(vaultPath: string, { refuseSymlinkWrites = false, hideSymlinks = false, isReadable = () => true }: { refuseSymlinkWrites?: boolean; hideSymlinks?: boolean; isReadable?: (path: string) => boolean } = {}) {
         this.root = realpathSync(resolve(vaultPath));
         this.refuseSymlinkWrites = refuseSymlinkWrites;
         this.hideSymlinks = hideSymlinks;
+        this.isShown = isReadable;
     }
 
     /** Whether `real`, the resolved form of `path`, is somewhere else: only case and Unicode form may differ. */
@@ -42,7 +47,7 @@ export class LocalVault implements VaultBackend {
     }
 
     /** Whether a file or folder on `path` is itself a symlink, dangling or not. */
-    private async crossesSymlink(path: string): Promise<boolean> {
+    async crossesSymlink(path: string): Promise<boolean> {
         for (let current = resolve(this.root, path); current.startsWith(this.root + sep); current = dirname(current)) {
             if (await this.isSymlink(current)) return true;
         }
@@ -75,7 +80,8 @@ export class LocalVault implements VaultBackend {
      */
     private async writePath(path: string, kind: "note" | "attachment", options: { noSymlink?: boolean } = {}): Promise<string> {
         const refuse = () => {
-            throw new Error(`Refusing to modify a file through a symlink while WRITE_FOLDERS or READ_FOLDERS is set: ${path}`);
+            // With READ_FOLDERS the link counts as hidden, so it gets the answer hidden paths get.
+            throw new Error(this.hideSymlinks ? hiddenWriteMessage(path) : `Refusing to modify a file through a symlink while WRITE_FOLDERS is set: ${path}`);
         };
         if (this.refuseSymlinkWrites) {
             // Before safePath, whose refusals would tell whether the target exists.
@@ -368,7 +374,7 @@ export class LocalVault implements VaultBackend {
             for await (const entry of glob("**/*.md", { cwd: searchDir })) {
                 // glob answers with the platform's separator; paths use '/'.
                 const full = folder ? `${folder}${entry.split(sep).join("/")}` : entry.split(sep).join("/");
-                if (!isValidNotePath(full) || (await this.isHiddenLink(full))) continue;
+                if (!isValidNotePath(full) || !this.isShown(full) || (await this.isHiddenLink(full))) continue;
                 entries.push(full);
             }
         } catch {
@@ -472,7 +478,7 @@ export class LocalVault implements VaultBackend {
             // Dot-folders (.obsidian, .trash, .git) are never attachments; skip them while walking.
             for await (const entry of glob("**/*", { cwd: this.root, exclude: (p: any) => String(typeof p === "string" ? p : p.name).split(/[/\\]/).some((seg: string) => seg.startsWith(".")) })) {
                 const path = entry.split(sep).join("/");
-                if (!isValidAttachmentPath(path) || (await this.isHiddenLink(path))) continue;
+                if (!isValidAttachmentPath(path) || !this.isShown(path) || (await this.isHiddenLink(path))) continue;
                 try {
                     // A symlink out of the vault would leak the target's name and
                     // size, and one to a note or dot-folder isn't an attachment.

@@ -131,7 +131,8 @@ interface VaultBackend {
 - `readScopedVault()` wraps the backend: hidden paths read as absent, and writes to them throw
 - `SearchIndex` drops hidden paths in `loadFromDisk()`, `update()` and `updateAttachment()`, so everything computed from the index covers visible files only
 - `Vault` gets the same predicate (`isReadable`) and skips hidden files in the change feeds before `getByMeta` loads their chunks
-- `applyReadScope()` merges both variables into one `WriteScope`, so the write tools' existing `checkWrite` also refuses hidden paths, before looking whether the file exists
+- `refuseWrite()` is what write tools and plugins ask: `checkWrite` for `WRITE_FOLDERS`, then the vault's `isReadable`, before looking whether the file exists. The two variables are checked separately, so a write needs both to allow it
+- `showsFolder()` lets a listing of a folder with nothing visible in it answer without touching the folder
 
 A new tool that goes through the vault and the index is covered; `read-scope-leak.test.ts` fails until it has calls there.
 

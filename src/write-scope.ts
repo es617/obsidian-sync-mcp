@@ -11,8 +11,7 @@
 // A folder listed without permissions gets all three, and `folder:none` gets
 // none of them (readable, never written). When WRITE_FOLDERS is set, paths
 // outside every listed folder are read-only; `/` stands for the vault root. The
-// most specific folder wins. What can be read is READ_FOLDERS' job: see
-// read-scope.ts, whose applyReadScope folds it into the rules used here.
+// most specific folder wins.
 
 export type WriteAction = "create" | "update" | "delete";
 export const WRITE_ACTIONS: readonly WriteAction[] = ["create", "update", "delete"];
@@ -21,8 +20,6 @@ export interface WriteRule {
     /** Vault-relative folder without leading/trailing slashes; "" is the vault root. */
     folder: string;
     allow: ReadonlySet<WriteAction>;
-    /** Set by applyReadScope: READ_FOLDERS hides the folder, so it is never named to a client. */
-    hidden?: true;
 }
 
 /** Parsed WRITE_FOLDERS, or null when writes are unrestricted. */
@@ -111,6 +108,8 @@ export function parseWriteFolders(raw: string | undefined): WriteScope {
 /** Why a configured folder can never match a path, or null when it's fine. */
 function folderShapeProblem(folder: string): string | null {
     if (folder.includes("\\")) return "uses a backslash; separate folders with '/'";
+    // 'Private:none:none' would otherwise name a folder 'Private:none' and leave Private as it was.
+    if (folder.includes(":")) return "has a ':' in the folder name, which Obsidian doesn't allow";
     const segments = folder === "" ? [] : folder.split("/");
     if (segments.some((s) => s === "" || s === "." || s === "..")) return "has an empty, '.' or '..' folder segment";
     return null;
@@ -124,7 +123,7 @@ function folderShapeProblem(folder: string): string | null {
  * a conservative second line: if one ever got through, it would be judged by
  * the folder it names on Windows, not by the root rule.
  */
-function normalizePath(path: string): string | null {
+export function normalizePath(path: string): string | null {
     const normalized = path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\//, "");
     // Backends reject traversal too; deny here so the scope check can't be reasoned around.
     const segments = normalized.split("/");
@@ -153,7 +152,7 @@ function mostSpecific<R extends { folder: string }>(rules: readonly R[], path: s
 }
 
 /** Whether `folder` is `parent` or below it, compared ignoring case. */
-function folderWithin(folder: string, parent: string): boolean {
+export function folderWithin(folder: string, parent: string): boolean {
     return fold(folder) === fold(parent) || contains(fold(parent), fold(folder));
 }
 
@@ -169,17 +168,21 @@ export function governingRules<R extends { folder: string }>(path: string, rules
 }
 
 /**
- * Fold a path the way case-insensitive targets compare it: NFC, then case
- * (lower-upper-lower, so pairs like 'ſ'/'s' and 'ẞ'/'ß' meet: 'ẞ' has no
+ * Fold a path the way case-insensitive targets compare it: Unicode form, then
+ * case (lower-upper-lower, so pairs like 'ſ'/'s' and 'ẞ'/'ß' meet: 'ẞ' has no
  * upper case of its own, so upper-then-lower alone keeps it apart from 'ß'),
  * and without the trailing dots and spaces Windows strips from each name.
+ * Accents are taken apart first and put together last: some letters have a
+ * single code point in one case only ('ΐ'), so NFC first would keep their
+ * spellings apart.
  */
 function fold(s: string): string {
     return s
-        .normalize("NFC")
+        .normalize("NFD")
         .toLowerCase()
         .toUpperCase()
         .toLowerCase()
+        .normalize("NFC")
         .split("/")
         .map((seg) => seg.replace(/[. ]+$/, ""))
         .join("/");
@@ -222,20 +225,21 @@ export function writeScopeWarnings(scope: WriteScope): string[] {
         return ["WRITE_FOLDERS: only 'none' entries, so no folder is writable. To make everything else writable, add '/' (e.g. '/,Archive:none')."];
     }
     return scope
-        .filter((r) => r.allow.size === ALL.size && (WRITE_ACTIONS as readonly string[]).includes(r.folder))
-        .map((r) => `WRITE_FOLDERS: '${r.folder}' is read as a fully writable folder named '${r.folder}/'. To combine permissions, join them with '+' (e.g. 'Raw:create+${r.folder}').`);
+        .filter((r) => r.allow.size === ALL.size && [...WRITE_ACTIONS, NO_ACCESS].includes(r.folder))
+        .map((r) => {
+            const hint = r.folder === NO_ACCESS ? `To make a folder read-only, write '<folder>:${NO_ACCESS}'.` : `To combine permissions, join them with '+' (e.g. 'Raw:create+${r.folder}').`;
+            return `WRITE_FOLDERS: '${r.folder}' is read as a fully writable folder named '${r.folder}/'. ${hint}`;
+        });
 }
 
 const folderLabel = (folder: string) => (folder === "" ? "/" : folder + "/");
 
 /**
- * e.g. "MCP/, Inbox/, Raw/ (create only)". Shown to clients, so hidden folders
- * are left out. A read-only folder is listed only as an exception inside a
- * writable one.
+ * e.g. "MCP/, Inbox/, Raw/ (create only)". A read-only folder is listed only
+ * as an exception inside a writable one.
  */
 export function describeFolders(scope: readonly WriteRule[]): string {
-    const visible = scope.filter((r) => !r.hidden);
-    const listed = visible.filter((r) => r.allow.size > 0 || visible.some((w) => w !== r && w.allow.size > 0 && folderWithin(r.folder, w.folder)));
+    const listed = scope.filter((r) => r.allow.size > 0 || scope.some((w) => w !== r && w.allow.size > 0 && folderWithin(r.folder, w.folder)));
     if (listed.length === 0) return "none";
     return listed
         .map((r) => {
@@ -250,10 +254,7 @@ export function describeFolders(scope: readonly WriteRule[]): string {
 /** Sentence appended to write tool descriptions; empty when writes are unrestricted. */
 export function describeWriteScope(scope: WriteScope): string {
     if (scope === null) return "";
-    const visible = scope.filter((r) => !r.hidden);
-    // Everything but hidden folders is writable: say nothing, rather than hint at them.
-    if (visible.length < scope.length && visible.every((r) => r.allow.size === ALL.size) && visible.some((r) => r.folder === "")) return "";
-    const limited = visible.some((r) => r.allow.size > 0 && r.allow.size < ALL.size);
+    const limited = scope.some((r) => r.allow.size > 0 && r.allow.size < ALL.size);
     const legend = limited
         ? " create = add new files, update = change existing files, delete = delete or move files away; the most specific folder applies."
         : "";
@@ -271,10 +272,8 @@ export function checkWrite(path: string, action: WriteAction, scope: WriteScope)
     const { allow, rules } = resolve(path, scope);
     if (allow.has(action)) return null;
     // Name the rule that withholds the action (with case variants, possibly the folded one).
-    const rule = rules.find((r) => r.hidden) ?? rules.find((r) => !r.allow.has(action));
-    if (!rule || rule.hidden) {
-        // A hidden folder isn't named, and listing '/' as writable would contradict the refusal.
-        if (rule && scope?.some((r) => r.folder === "" && r.allow.size > 0)) return `Write access denied: '${path}' is not in a writable folder.`;
+    const rule = rules.find((r) => !r.allow.has(action));
+    if (!rule) {
         return `Write access denied: '${path}' is outside the writable folders (${describeFolders(scope ?? [])}).`;
     }
     if (rule.allow.size === 0) return `Write access denied: ${folderLabel(rule.folder)} is read-only, so '${path}' can't be ${VERB[action]}.`;

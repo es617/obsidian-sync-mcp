@@ -816,11 +816,11 @@ describe("Creates hold against other writers (stubbed manipulator)", () => {
 
 describe("Change feeds skip what isReadable rejects before loading it (stubbed manipulator)", () => {
     /** A vault whose feed holds these paths; `loaded` lists the documents whose bodies were fetched. */
-    function feedVault(paths: string[]) {
+    function feedVault(paths: string[], isReadable?: (path: string) => boolean) {
         const loaded: string[] = [];
         const metas = paths.map((path) => ({ _id: path.toLowerCase(), path, type: "plain", size: 1, mtime: 1 }));
         let filter: (meta: any) => boolean = () => true;
-        const vault = new Vault({ couchdbUrl: "http://stub", couchdbUser: "u", couchdbPassword: "p", database: "d", isReadable: (p) => !p.startsWith("Private/") });
+        const vault = new Vault({ couchdbUrl: "http://stub", couchdbUser: "u", couchdbPassword: "p", database: "d", isReadable });
         (vault as any).manipulator = {
             liveSyncLocalDB: {
                 localDatabase: { changes: async () => ({ results: metas.map((doc) => ({ doc })), last_seq: 9 }) },
@@ -836,10 +836,11 @@ describe("Change feeds skip what isReadable rejects before loading it (stubbed m
         };
         return { vault, loaded, metas, interested: (meta: any) => filter(meta) };
     }
+    const publicOnly = (path: string) => !path.startsWith("Private/");
     const PATHS = ["Public/a.md", "Private/secret.md", "Private/broken.md", "Public/pic.png", "Private/shot.png"];
 
     it("catchUp: hidden bodies are never fetched, reported or counted as unreadable", async () => {
-        const { vault, loaded } = feedVault(PATHS);
+        const { vault, loaded } = feedVault(PATHS, publicOnly);
         const seen: string[] = [];
         const stats = { unreadable: 0 };
         await vault.catchUp("0", (path) => seen.push(path), undefined, stats, (path) => seen.push(path));
@@ -848,8 +849,17 @@ describe("Change feeds skip what isReadable rejects before loading it (stubbed m
         assert.equal(stats.unreadable, 0);
     });
 
+    it("without isReadable every file is reported", async () => {
+        const { vault, metas, interested } = feedVault(["Public/a.md", "Private/secret.md", "Private/shot.png"]);
+        const seen: string[] = [];
+        await vault.catchUp("0", (path) => seen.push(path), undefined, { unreadable: 0 }, (path) => seen.push(path));
+        assert.deepEqual(seen, ["Public/a.md", "Private/secret.md", "Private/shot.png"]);
+        vault.watchChanges(() => {});
+        assert.deepEqual(metas.filter(interested).map((m) => m.path), ["Public/a.md", "Private/secret.md"]);
+    });
+
     it("watchChanges: the filter that runs before a body is loaded rejects hidden files", () => {
-        const { vault, metas, interested } = feedVault(PATHS);
+        const { vault, metas, interested } = feedVault(PATHS, publicOnly);
         const attachments: string[] = [];
         vault.watchChanges(() => {}, (path) => attachments.push(path));
         assert.deepEqual(metas.filter(interested).map((m) => m.path), ["Public/a.md"]);

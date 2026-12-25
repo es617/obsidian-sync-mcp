@@ -13,8 +13,10 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { LocalVault } from "./vault-local.js";
+import { NoteNotFoundError, RevisionMismatchError, type RevisedNote, type UpdateOptions, type UpdateResult } from "./vault-backend.js";
 import { readScopedVault } from "./vault-readscope.js";
 import { SearchIndex } from "./search.js";
 import { registerTools } from "./tools.js";
@@ -22,7 +24,7 @@ import { registerAttachmentTools } from "./attachment-tools.js";
 import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
 import { UploadRegistry } from "./uploads.js";
 import { BUILT_IN_TOOL_NAMES, guardedVault } from "./plugins.js";
-import { applyReadScope, isReadable, parseReadFolders } from "./read-scope.js";
+import { isReadable, parseReadFolders, visibleWriteRules } from "./read-scope.js";
 import { parseWriteFolders } from "./write-scope.js";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
@@ -85,6 +87,27 @@ const CONFIGS: Array<{ read: string; write?: string }> = [
     { read: "Public,Private:none", write: "Public:create+update" },
 ];
 
+/**
+ * A vault with revisions, which only CouchDB mode has: with them, read_note,
+ * edit_note and write_note go through other backend calls than in local mode.
+ */
+class RevisionVault extends LocalVault {
+    async readNoteRevision(path: string): Promise<RevisedNote | null> {
+        const content = await this.readNote(path);
+        return content === null ? null : { content, revision: `1-${createHash("sha1").update(content).digest("hex")}` };
+    }
+
+    async updateNote(path: string, apply: (content: string) => string, { expectedRevision }: UpdateOptions = {}): Promise<UpdateResult> {
+        const note = await this.readNoteRevision(path);
+        if (note === null) throw new NoteNotFoundError(path);
+        if (expectedRevision !== undefined && expectedRevision !== note.revision) throw new RevisionMismatchError(path, expectedRevision, note.revision);
+        await this.writeNote(path, apply(note.content), { mode: "update" });
+        return { ...(await this.readNoteRevision(path))!, attempts: 1 };
+    }
+}
+
+const BACKENDS = { "local mode": LocalVault, "with revisions, as in CouchDB mode": RevisionVault };
+
 describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
     let dir: string;
     before(async () => { dir = await mkdtemp(join(tmpdir(), "read-scope-")); });
@@ -99,7 +122,7 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
     }
 
     /** The server's parts wired as in main.ts, over a vault with or without the hidden files. */
-    async function world({ read, write }: { read: string; write?: string }, withHidden: boolean, scoped = true) {
+    async function world({ read, write }: { read: string; write?: string }, withHidden: boolean, scoped = true, Backend: typeof LocalVault = LocalVault) {
         const root = await mkdtemp(join(dir, "v-"));
         await put(root, VISIBLE);
         if (withHidden) await put(root, HIDDEN);
@@ -110,8 +133,8 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
             await symlink("../Private/zzshot.png", join(root, "Public/alias.png"));
         }
         const readFolders = scoped ? parseReadFolders(read) : null;
-        const writeFolders = applyReadScope(parseWriteFolders(write), readFolders);
-        const vault = readScopedVault(new LocalVault(root, { refuseSymlinkWrites: writeFolders !== null, hideSymlinks: readFolders !== null }), readFolders);
+        const writeFolders = visibleWriteRules(parseWriteFolders(write), readFolders);
+        const vault = readScopedVault(new Backend(root, { refuseSymlinkWrites: writeFolders !== null || readFolders !== null, hideSymlinks: readFolders !== null, isReadable: (p) => isReadable(p, readFolders) }), readFolders);
         const index = new SearchIndex(undefined, undefined, (p) => isReadable(p, readFolders));
         for (const { path, mtime } of await vault.listNotesWithMtime()) index.update(path, (await vault.readNote(path))!, mtime);
         index.replaceAttachments(await vault.listAttachments!());
@@ -146,11 +169,11 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
         assert.deepEqual(Object.keys(CALLS).sort(), [...BUILT_IN_TOOL_NAMES].sort());
     });
 
-    for (const config of CONFIGS) {
-        const label = `READ_FOLDERS=${config.read}${config.write ? ` WRITE_FOLDERS=${config.write}` : ""}`;
+    for (const [mode, Backend] of Object.entries(BACKENDS)) for (const config of CONFIGS) {
+        const label = `${mode}, READ_FOLDERS=${config.read}${config.write ? ` WRITE_FOLDERS=${config.write}` : ""}`;
         it(`${label}: every answer is the same as if the hidden files didn't exist`, async () => {
-            const real = await world(config, true);
-            const twin = await world(config, false);
+            const real = await world(config, true, true, Backend);
+            const twin = await world(config, false, true, Backend);
             assert.deepEqual(real.tools.map((t) => t.name).sort(), Object.keys(CALLS).sort());
             assert.deepEqual(real.tools.map((t) => t.description), twin.tools.map((t) => t.description));
             for (const tool of real.tools) assert.doesNotMatch(tool.description, /private/i, tool.name);
@@ -168,13 +191,13 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
         });
     }
 
-    it("the comparison notices a leak: without READ_FOLDERS the answers differ", async () => {
+    for (const [mode, Backend] of Object.entries(BACKENDS)) it(`${mode}: the comparison notices a leak, as without READ_FOLDERS the answers differ`, async () => {
         const blind: string[] = [];
         for (const [name, calls] of Object.entries(CALLS)) {
             // write_note answers "saved" to a create and an overwrite alike; only a create-only folder tells them apart.
             const config = { read: "", write: name === "write_note" ? "/:create" : undefined };
-            const real = await world(config, true, false);
-            const twin = await world(config, false, false);
+            const real = await world(config, true, false, Backend);
+            const twin = await world(config, false, false, Backend);
             let differs = false;
             for (const args of calls) differs = (await real.call(name, args)) !== (await twin.call(name, args)) || differs;
             if (!differs) blind.push(name);
@@ -203,6 +226,94 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
         assert.deepEqual(await answers(true), await answers(false));
     });
 
+    it("the wrapper passes no hidden path to the backend, whatever the method", async () => {
+        const reached: string[] = [];
+        const info = { size: 1, ctime: 1, mtime: 1 };
+        const both = ["Public/a", "Private/b"];
+        // Answers every call, and reports hidden files wherever it reports any.
+        const backend = new Proxy({}, {
+            get: (_target, method: string) => (...args: any[]) => {
+                reached.push(method);
+                if (method === "listNotes") return Promise.resolve(both);
+                if (method === "listNotesWithMtime") return Promise.resolve(both.map((path) => ({ path, mtime: 1 })));
+                if (method === "listAttachments") return Promise.resolve(both.map((path) => ({ path, ...info })));
+                if (method === "watchChanges") for (const p of both) { args[0](p, "text", 1, 1); args[1]?.(p, info); }
+                if (method === "catchUp") for (const p of both) { args[1](p, "text", 1); args[4]?.(p, info); }
+                return Promise.resolve("reached");
+            },
+        }) as any;
+        const vault: any = readScopedVault(backend, parseReadFolders("/,Private:none"));
+        const notFound = async (call: Promise<unknown>) => assert.equal(await call, null);
+        const denied = async (call: Promise<unknown>) => { await assert.rejects(call, { message: "Write access denied: 'Private/b' is not in a writable folder." }); };
+        /** Per method: how a call with this path has to end when the path is hidden. */
+        const byPath: Record<string, [call: (path: string) => Promise<unknown>, hidden: (call: Promise<unknown>) => Promise<void>][]> = {
+            readNote: [[(p) => vault.readNote(p), notFound]],
+            readNoteRevision: [[(p) => vault.readNoteRevision(p), notFound]],
+            getMetadata: [[(p) => vault.getMetadata(p), notFound]],
+            getAttachmentInfo: [[(p) => vault.getAttachmentInfo(p), notFound]],
+            writeNote: [[(p) => vault.writeNote(p, "x"), denied]],
+            updateNote: [[(p) => vault.updateNote(p, (t: string) => t), async (call) => { await assert.rejects(call, NoteNotFoundError); }]],
+            deleteNote: [[(p) => vault.deleteNote(p), denied]],
+            moveNote: [[(p) => vault.moveNote(p, "Public/c"), denied], [(p) => vault.moveNote("Public/c", p), denied]],
+            writeAttachment: [[(p) => vault.writeAttachment(p, PNG), denied]],
+            deleteAttachment: [[(p) => vault.deleteAttachment(p), denied]],
+            moveAttachment: [[(p) => vault.moveAttachment(p, "Public/c"), denied], [(p) => vault.moveAttachment("Public/c", p), denied]],
+        };
+        for (const [method, calls] of Object.entries(byPath)) for (const [call, hidden] of calls) {
+            await hidden(call("Private/b"));
+            assert.deepEqual(reached.splice(0), [], method);
+            assert.equal(await call("Public/a"), "reached", method);
+            assert.deepEqual(reached.splice(0), [method]);
+        }
+        const reporting: Record<string, (seen: (path: string) => void) => Promise<void>> = {
+            listNotes: async (seen) => (await vault.listNotes()).forEach(seen),
+            listNotesWithMtime: async (seen) => (await vault.listNotesWithMtime()).forEach((n: any) => seen(n.path)),
+            listAttachments: async (seen) => (await vault.listAttachments()).forEach((a: any) => seen(a.path)),
+            watchChanges: async (seen) => { const paths: string[] = []; vault.watchChanges((p: string) => paths.push(p), (p: string) => paths.push(p)); assert.equal(paths.length, 2); seen(paths[0]); assert.equal(paths[1], paths[0]); },
+            catchUp: async (seen) => { const paths: string[] = []; await vault.catchUp("0", (p: string) => paths.push(p), undefined, undefined, (p: string) => paths.push(p)); assert.equal(paths.length, 2); seen(paths[0]); assert.equal(paths[1], paths[0]); },
+        };
+        for (const [method, report] of Object.entries(reporting)) {
+            const paths: string[] = [];
+            await report((p) => paths.push(p));
+            assert.deepEqual(paths, ["Public/a"], method);
+        }
+        // A method added to the wrapper has to be added here.
+        assert.deepEqual(Object.keys(vault).sort(), [...Object.keys(byPath), ...Object.keys(reporting), "init", "close", "isReadable"].sort());
+    });
+
+    it("listing a hidden folder never reaches the backend, so its size can't show in the timing", async () => {
+        const listed: (string | undefined)[] = [];
+        const backend = {
+            listNotes: async (folder?: string) => { listed.push(folder); return []; },
+            listNotesWithMtime: async (folder?: string) => { listed.push(folder); return []; },
+        } as any;
+        const vault = readScopedVault(backend, parseReadFolders("/,Private:none,Vault:none,Vault/Shown"));
+        for (const folder of ["Private", "Private/", "private", "Private/deep", "Private/missing", "./Private", "x/../Private"]) {
+            assert.deepEqual([await vault.listNotes(folder), await vault.listNotesWithMtime(folder)], [[], []]);
+        }
+        assert.deepEqual(listed, []);
+        // Hidden itself, but with a visible folder in it.
+        await vault.listNotes("Vault");
+        assert.deepEqual(listed, ["Vault"]);
+    });
+
+    it("a write through a symlink in a visible folder is answered like one to a hidden path", async () => {
+        const w = await world(CONFIGS[0], true);
+        for (const path of ["Public/alias.md", "Public/link/secret.md"]) {
+            assert.equal(await w.call("write_note", { path, content: "x" }), `threw Write access denied: '${path}' is not in a writable folder.`);
+        }
+    });
+
+    it("the index refuses hidden paths itself, whoever hands them over", () => {
+        const scope = parseReadFolders("/,Private:none");
+        const index = new SearchIndex(undefined, undefined, (p) => isReadable(p, scope));
+        index.update("Private/secret.md", "alpha [[a]]", 1);
+        index.updateAttachment("Private/zzshot.png", 4, 1);
+        assert.deepEqual([index.listPaths(), index.listAttachments(), index.getBacklinks("a.md")], [[], [], []]);
+        index.replaceAttachments([{ path: "Private/zzshot.png", size: 4, mtime: 1 } as any, { path: "Public/pic.png", size: 4, mtime: 1 } as any]);
+        assert.deepEqual(index.listAttachments().map((a) => a.path), ["Public/pic.png"]);
+    });
+
     it("a hidden folder's metadata from an earlier run is dropped, also from the file on disk", async () => {
         const file = join(dir, "index.json");
         const before = new SearchIndex(file);
@@ -219,5 +330,31 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
         assert.deepEqual(now.listAllTags(), []);
         assert.deepEqual(now.getBacklinks("Public/a.md"), []);
         assert.doesNotMatch(await readFile(file, "utf-8"), /secret|zz|shared/);
+
+        // Also when only an attachment is hidden; and a file without anything hidden isn't written again.
+        const saves = async (hiddenAttachment: boolean) => {
+            const index = new SearchIndex(file);
+            index.update("Public/a.md", "alpha", 1);
+            index.updateAttachment("Public/pic.png", 4, 1);
+            if (hiddenAttachment) index.updateAttachment("Private/zzshot.png", 4, 1);
+            await index.saveToDisk();
+            const next = new SearchIndex(file, undefined, (p) => isReadable(p, scope));
+            let count = 0;
+            const save = next.saveToDisk.bind(next);
+            next.saveToDisk = () => { count++; return save(); };
+            await next.loadFromDisk();
+            assert.deepEqual(next.listAttachments().map((a) => a.path), ["Public/pic.png"]);
+            assert.doesNotMatch(await readFile(file, "utf-8"), /zzshot/);
+            return count;
+        };
+        assert.deepEqual([await saves(true), await saves(false)], [1, 0]);
+    });
+
+    it("local mode's own listings skip hidden files and still list only their kind", async () => {
+        const root = await mkdtemp(join(dir, "l-"));
+        await put(root, { ...VISIBLE, ...HIDDEN, "Public/notes.txt": "x", ".obsidian/icon.png": PNG });
+        const vault = new LocalVault(root, { isReadable: (p) => !p.startsWith("Private/") });
+        assert.deepEqual(await vault.listNotes(), ["Public/a.md", "Public/b.md"]);
+        assert.deepEqual((await vault.listAttachments()).map((a) => a.path), ["Public/pic.png"]);
     });
 });
