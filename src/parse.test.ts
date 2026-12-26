@@ -505,8 +505,9 @@ Also #shared inline`;
             parseFrontmatterAndLinks(content + " [[end]]");
             const ms = performance.now() - start;
             // Large enough that quadratic patterns take around 10 s here, so the
-            // limit is far above linear time even on a slow CI runner.
-            assert.ok(ms < 1000, `${JSON.stringify(content.slice(0, 8))}... took ${ms.toFixed(0)} ms`);
+            // limit is far above linear time even on a slow, shared CI runner
+            // (1 s was occasionally exceeded there).
+            assert.ok(ms < 3000, `${JSON.stringify(content.slice(0, 8))}... took ${ms.toFixed(0)} ms`);
         }
         assert.deepEqual(parseFrontmatterAndLinks("[](a".repeat(10000) + " [[end]]").links, ["end"]);
     });
