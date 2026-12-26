@@ -126,6 +126,11 @@ test("a case variant can't escape a restricted folder", () => {
     const sharp = parseWriteFolders("/,Straße:create");
     assert.deepEqual(allowed("Straẞe/a.md", sharp), ["create"]);
     assert.deepEqual(allowed("STRASSE/a.md", sharp), ["create"]);
+    // Greek letters with two accents: upper-casing ΐ gives Ϊ́ (two code points),
+    // which LiveSync and APFS still treat as the same folder.
+    const greek = parseWriteFolders("/,\u0390:create,\u03B0:none");
+    assert.deepEqual(allowed("\u03AA\u0301/a.md", greek), ["create"]);
+    assert.deepEqual(allowed("\u03AB\u0301/a.md", greek), []);
 });
 
 test("checkWrite: null when allowed, a reason when not", () => {
