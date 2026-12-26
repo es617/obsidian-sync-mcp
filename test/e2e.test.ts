@@ -669,6 +669,21 @@ describe("E2E: attachments", () => {
         assert.ok(meta.includes("Embedded or linked in: Welcome.md"), meta);
     });
 
+    it("uploads a file with embed_in_note and appends it with an escaped caption", async () => {
+        await callTool("write_note", { path: "Talks/Conf.md", content: "# Conf\nSlides:" });
+        const out = await callTool("create_attachment_upload", {
+            path: "Talks/img/dot.png", embed_in_note: "Talks/Conf.md", caption: "Agenda *v1*",
+        });
+        const url = out.match(/http:\/\/\S+\/attachments\/upload\/[A-Za-z0-9_-]+/)![0];
+        const resp = await fetch(url, { method: "PUT", body: png });
+        assert.equal(resp.status, 201);
+        assert.equal((await resp.json()).embedded_in, "Talks/Conf.md");
+        const note = await callTool("read_note", { path: "Talks/Conf.md" });
+        assert.ok(note.includes("# Conf\nSlides:\n\n![[Talks/img/dot.png]]\n*Agenda \\*v1\\**\n"), note);
+        await callTool("delete_attachment", { path: "Talks/img/dot.png" });
+        await callTool("delete_note", { path: "Talks/Conf.md" });
+    });
+
     it("rejects an upload over ATTACHMENT_MAX_BYTES and writes nothing", async () => {
         const out = await callTool("create_attachment_upload", { path: "Attachments/big.pdf" });
         const url = out.match(/http:\/\/\S+\/attachments\/upload\/[A-Za-z0-9_-]+/)![0];

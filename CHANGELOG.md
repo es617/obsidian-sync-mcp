@@ -4,6 +4,7 @@
 
 ### Features
 - **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist, are left out of listings, search, tags, backlinks and counts, and can't be written. Unset, the whole vault stays readable (#91).
+- **Save and embed attachments in one call.** `create_attachment_upload` and `write_attachment` accept `embed_in_note` (and optional `caption`) to append `![[path]]` to an existing note after saving.
 
 ### Changed
 - `WRITE_FOLDERS` accepts `none` for a read-only folder inside a writable one (`/,Archive:none`), warns about a folder named `none`, and refuses an entry with more than one `:`, which could never match.

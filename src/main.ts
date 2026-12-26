@@ -17,6 +17,7 @@ import { describeReadScope, isReadable, parseReadFolders, readScopeWarnings, vis
 import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
+import { embedInNote } from "./embed.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
@@ -470,7 +471,7 @@ function startCouchDbWatcher() {
 
 // --- MCP Server ---
 const ATTACHMENT_INSTRUCTIONS = ATTACHMENTS_ENABLED
-    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Then embed the file in a note with ![[path]]."
+    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Pass embed_in_note to append the file to a note in the same call, or embed it yourself with ![[path]]."
     : "";
 const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
 const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
@@ -573,6 +574,9 @@ registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, 
 
 if (ATTACHMENTS_ENABLED) {
     const uploadRegistry = new UploadRegistry({ ttlMs: ATTACHMENT_UPLOAD_TTL_SECONDS * 1000 });
+    const logAttachmentError = (path: string, err: unknown) => {
+        console.error(`Attachment upload failed${debugLogging ? ` (${path})` : ""}: ${describeError(err, debugLogging)}`);
+    };
     registerAttachmentTools(server, {
         vault,
         searchIndex,
@@ -584,6 +588,7 @@ if (ATTACHMENTS_ENABLED) {
         base64MaxBytes: ATTACHMENT_INLINE_MAX_BYTES,
         registry: uploadRegistry,
         baseUrl: BASE_URL,
+        onEmbedError: logAttachmentError,
     });
     if (!READ_ONLY) {
         // The route has no other auth: the single-use token in the URL is the credential.
@@ -594,9 +599,8 @@ if (ATTACHMENTS_ENABLED) {
                 searchIndex.updateAttachment(path, size, Date.now());
                 if (debugLogging) console.log(`[debug] attachment upload: ${path} (${size} bytes)`);
             },
-            onError: (path, err) => {
-                console.error(`Attachment upload failed${debugLogging ? ` (${path})` : ""}: ${describeError(err, debugLogging)}`);
-            },
+            onEmbed: (path, embed) => embedInNote(vault, searchIndex, WRITE_FOLDERS, VAULT_NAME, path, embed, logAttachmentError),
+            onError: logAttachmentError,
         });
     }
     console.log(

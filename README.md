@@ -286,14 +286,21 @@ With `ATTACHMENTS_ENABLED=true`, agents can also store images, PDFs, audio and v
 
 | Tool | Description |
 |---|---|
-| `create_attachment_upload` | Get a one-time upload URL for a vault path. The agent sends the raw bytes there with HTTP `PUT`, e.g. `curl -fsS -X PUT --data-binary @shot.png '<url>'`. Use this for anything but tiny files |
-| `write_attachment` | Fallback for clients that cannot make HTTP requests: save a tiny file from base64 (default limit 32 KB). Every byte is a model output token, so a 32 KB file is already ~13k tokens and minutes of generation |
+| `create_attachment_upload` | Get a one-time upload URL for a vault path. The agent sends the raw bytes there with HTTP `PUT`, e.g. `curl -fsS -X PUT --data-binary @shot.png '<url>'`. Use this for anything but tiny files. With `embed_in_note`, the file is embedded in that note once the upload succeeds |
+| `write_attachment` | Fallback for clients that cannot make HTTP requests: save a tiny file from base64 (default limit 32 KB). Every byte is a model output token, so a 32 KB file is already ~13k tokens and minutes of generation. Takes `embed_in_note` too |
 | `move_attachment` | Move or rename an attachment (embeds in notes are not rewritten; the response lists notes that still point at the old path) |
 | `delete_attachment` | Delete an attachment |
 | `get_attachment_metadata` | Size, timestamps, and the notes that embed or link it |
 | `list_attachments` | List attachments with size, date and how many notes use each. Filter by folder, name or extension, sort by name, date or size, or pass `unreferenced=true` to find files no note embeds or links |
 
-The agent then embeds the file in a note with `edit_note`, e.g. `![[Attachments/shot.png]]`.
+To save a file and append its embed to an existing note in one call, pass `embed_in_note` to `create_attachment_upload` or `write_attachment`:
+
+| Parameter | Description |
+|---|---|
+| `embed_in_note` | Vault-relative path of an existing note to append `![[path]]` to (with a blank line before it). Validated before anything is stored (valid note path, `WRITE_FOLDERS` `update` permission, `READ_FOLDERS` visibility, note exists, and attachment path has no `#`, `|`, `[` or `]` that break wikilink embeds) |
+| `caption` | Optional italic line under the embed, so it shows in Obsidian and is found by `search_notes` |
+
+If the note already embeds the file (for example when using `overwrite=true`), it is left unchanged so no duplicate embed is added. For an upload, the embed is added after the `PUT` succeeds through the same edit path as `edit_note` (including CouchDB revision checks and retries); the `201` response then has `embedded_in`, or `embed_error` if the note changed or vanished in the meantime (the file is stored either way). Without `embed_in_note`, embed the file yourself with `edit_note`, e.g. `![[Attachments/shot.png]]`.
 
 Upload URLs are served by this server at `BASE_URL/attachments/upload/<token>`, so `BASE_URL` must be reachable by the agent. The token in the URL is the only credential for that request: 32 random bytes, valid for one upload, one path, and `ATTACHMENT_UPLOAD_TTL_SECONDS`. Path checks, `WRITE_FOLDERS` and the size limit are applied when the URL is created, and existing files are never replaced unless the agent passed `overwrite=true` (which also needs the `update` permission under `WRITE_FOLDERS`). That last rule is checked again when the file is written, in the same step as the write, so of two concurrent uploads to one new path only the first succeeds and the other gets `409`.
 
