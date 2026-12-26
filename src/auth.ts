@@ -264,7 +264,13 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
 
         cleanupPending();
         if (pendingAuths.size >= MAX_PENDING) {
-            return c.text("Too many pending authorizations", 429);
+            // Anyone can open sign-in pages, so refusing new ones would let a
+            // stranger keep the owner out. Drop the oldest page still waiting
+            // for the password instead (a Map iterates in insertion order).
+            const oldest = [...pendingAuths.values()].find((p) => !p.approved);
+            if (!oldest) return c.text("Too many pending authorizations", 429);
+            pendingAuths.delete(oldest.code);
+            csrfTokens.delete(oldest.code);
         }
 
         const code = randomBytes(32).toString("hex");
