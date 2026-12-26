@@ -29,12 +29,12 @@
 //   re-initializing, but not every client does (see parseSessionIdleTimeout).
 //
 // Known limits (also in the README, "MCP sessions"):
-// - Idle means "no authenticated POST": mcp-proxy does not authenticate GETs,
-//   and a tool call that runs longer than idleMs is cut when its session is
-//   reaped.
+// - Idle means "no authenticated POST to the MCP endpoint": request-gate.ts
+//   checks the token on the other routes without recording activity, and a
+//   tool call that runs longer than idleMs is cut when its session is reaped.
 // - Only streamable-HTTP sessions are closed for being idle. Legacy /sse
-//   sessions are exempt (their POST /messages never authenticates, so they
-//   would look idle while busy); they end when their GET response closes.
+//   sessions are exempt (their POST /messages isn't recorded, so they would
+//   look idle while busy); they end when their GET response closes.
 // - A resumed standalone GET stream replays what the session missed but does
 //   not receive later server-initiated messages; see BoundedEventStore.replay.
 
