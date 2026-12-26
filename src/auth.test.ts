@@ -2,6 +2,9 @@ import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { createHash, randomBytes } from "crypto";
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
 
 function setup(password = "test-password") {
@@ -593,4 +596,72 @@ describe("safeEqual", () => {
         // "é" is one UTF-16 unit but two UTF-8 bytes: the case that made timingSafeEqual throw.
         assert.equal(safeEqual("Bearer abcé", "Bearer abcd"), false);
     });
+});
+
+describe("saved tokens and a changed password", () => {
+    /** Sign in with `password` and return the tokens, saved to `path`. */
+    async function signIn(path: string, password: string) {
+        const app = new Hono();
+        mountPasswordAuth(app, "https://example.com", password, path);
+        const client = await registerClient(app);
+        const { verifier, challenge } = generatePKCE();
+        const { fields } = await getAuthorizePage(app, client.client_id, challenge);
+        await submitPassword(app, fields.code, fields.csrf, password);
+        const resp = await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                grant_type: "authorization_code",
+                code: fields.code,
+                client_id: client.client_id,
+                code_verifier: verifier,
+                redirect_uri: "https://app.example.com/callback",
+            }).toString(),
+        });
+        return { client, challenge, ...((await resp.json()) as { access_token: string; refresh_token: string }) };
+    }
+    /** A restart: load `path` with `password`. */
+    async function restart(path: string, password: string) {
+        const app = new Hono();
+        const auth = mountPasswordAuth(app, "https://example.com", password, path);
+        await auth.loadTokens();
+        const refresh = async (token: string) => (await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: token }).toString(),
+        })).status;
+        return { app, auth, refresh };
+    }
+    async function withFile(run: (path: string) => Promise<void>) {
+        const dir = await mkdtemp(join(tmpdir(), "auth-"));
+        try { await run(join(dir, "auth-tokens.json")); } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+
+    it("keeps the tokens when the password is the same", () => withFile(async (path) => {
+        const s = await signIn(path, "old");
+        const { auth, refresh } = await restart(path, "old");
+        assert.ok(auth.validateToken(`Bearer ${s.access_token}`));
+        assert.equal(await refresh(s.refresh_token), 200);
+    }));
+
+    it("drops them for good when it changed, but keeps the client registration", () => withFile(async (path) => {
+        const s = await signIn(path, "old");
+        const changed = await restart(path, "new");
+        assert.ok(!changed.auth.validateToken(`Bearer ${s.access_token}`));
+        assert.equal(await changed.refresh(s.refresh_token), 400);
+        assert.equal((await getAuthorizePage(changed.app, s.client.client_id, s.challenge)).resp.status, 200);
+        const back = await restart(path, "old");
+        assert.ok(!back.auth.validateToken(`Bearer ${s.access_token}`));
+    }));
+
+    it("keeps tokens from a file saved before the check existed, and never saves the password", () => withFile(async (path) => {
+        const s = await signIn(path, "a-long-password");
+        const raw = await readFile(path, "utf-8");
+        assert.ok(!raw.includes("a-long-password"));
+        const { passwordCheck, ...older } = JSON.parse(raw);
+        assert.match(passwordCheck, /^[0-9a-f]{32}:[0-9a-f]{64}$/);
+        await writeFile(path, JSON.stringify(older));
+        const { auth } = await restart(path, "a-long-password");
+        assert.ok(auth.validateToken(`Bearer ${s.access_token}`));
+    }));
 });
