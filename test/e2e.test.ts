@@ -126,6 +126,19 @@ describe("E2E: Auth", () => {
         assert.equal(resp.status, 401);
     });
 
+    it("answers an unauthenticated POST without waiting for its body", async () => {
+        const status = await new Promise<number | undefined>((resolve, reject) => {
+            const req = httpRequest(BASE, { method: "POST", headers: { "Content-Type": "application/json" } }, (res) => {
+                resolve(res.statusCode);
+                req.destroy();
+            });
+            req.on("error", reject);
+            req.setTimeout(5000, () => req.destroy(new Error("no answer before the body ended")));
+            req.write("{"); // never ended
+        });
+        assert.equal(status, 401);
+    });
+
     it("rejects a non-ASCII bearer token with a normal 401", async () => {
         // Same string length as the real header but more UTF-8 bytes; this used to
         // throw inside the token check and surface the crypto error in the response.

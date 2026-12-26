@@ -5,10 +5,11 @@ import type { AddressInfo } from "node:net";
 import { gateListener, needsGate } from "./request-gate.js";
 
 describe("needsGate", () => {
-    it("covers the routes mcp-proxy serves without authenticate", () => {
+    it("covers the routes mcp-proxy serves, or reads, before authenticate", () => {
         for (const [method, url] of [
             ["GET", "/mcp"],
             ["DELETE", "/mcp"],
+            ["POST", "/mcp"],
             ["GET", "/mcp?x=1"],
             ["GET", "/x/../mcp"],
             ["POST", "/messages?sessionId=abc"],
@@ -17,7 +18,6 @@ describe("needsGate", () => {
     });
     it("leaves routes with their own checks alone", () => {
         for (const [method, url] of [
-            ["POST", "/mcp"],
             ["GET", "/sse"],
             ["OPTIONS", "/mcp"],
             ["GET", "/.well-known/oauth-protected-resource/mcp"],

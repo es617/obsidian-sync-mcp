@@ -17,6 +17,7 @@ import { randomUUID, randomBytes, createHash, scryptSync, timingSafeEqual } from
 import { readFile, writeFile, mkdir, chmod } from "fs/promises";
 import { dirname } from "path";
 import type { Hono } from "hono";
+import { BodyTooLargeError, readBodyLimited } from "./uploads.js";
 
 interface PendingAuth {
     clientId: string;
@@ -54,6 +55,8 @@ const BASE_LOCKOUT_MS = 5 * 1000; // 5 seconds, doubles each lockout
 const MAX_CLIENTS = 100;
 const MAX_PENDING = 100;
 const PENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
+/** The OAuth endpoints are open to anyone and read their body into memory; the largest real one is a registration of a few KB. */
+const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 
 /**
  * Constant-time string comparison for secrets. Comparing SHA-256 digests gives
@@ -168,6 +171,22 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
             scopes_supported: ["mcp"],
         });
+    });
+
+    app.use("/oauth/*", async (c, next) => {
+        if (c.req.method === "POST") {
+            const tooLarge = () => c.json({ error: "invalid_request", error_description: "Request body too large" }, 413);
+            // Refused from the header alone when it says so, else cut off while reading.
+            if (Number(c.req.header("content-length")) > MAX_OAUTH_BODY_BYTES) return tooLarge();
+            try {
+                const body = await readBodyLimited(c.req.raw.body, MAX_OAUTH_BODY_BYTES);
+                c.req.raw = new Request(c.req.raw.url, { method: "POST", headers: c.req.raw.headers, body });
+            } catch (err) {
+                if (err instanceof BodyTooLargeError) return tooLarge();
+                throw err;
+            }
+        }
+        await next();
     });
 
     // --- Dynamic Client Registration (RFC 7591) ---

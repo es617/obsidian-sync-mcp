@@ -10,6 +10,11 @@
  * so proxies log it too. The MCP spec asks for the token on every request and
  * forbids using a session for authentication.
  *
+ * POST to the MCP endpoint is checked here as well: mcp-proxy authenticates it,
+ * but only after it has read the whole body into memory, without a limit, so
+ * anyone could make the server run out of memory. Refused here, the body is
+ * never kept. mcp-proxy then checks the token a second time.
+ *
  * mcp-proxy has no hook in front of these routes, so the request listener it
  * hands to http.createServer is wrapped, once per process. Remove this once
  * mcp-proxy authenticates them itself.
@@ -20,11 +25,11 @@ import http, { type IncomingMessage, type RequestListener, type ServerResponse }
 /** Resolves when the request is allowed; throws the Response to send when it isn't. */
 export type Authorize = (req: IncomingMessage) => Promise<unknown>;
 
-/** Whether mcp-proxy would serve this request without calling `authenticate`. */
+/** Whether mcp-proxy would serve this request, or read its body, before calling `authenticate`. */
 export function needsGate(method: string | undefined, url: string | undefined, endpoint: string): boolean {
     // The same tests mcp-proxy routes by: a raw prefix for /messages, the parsed path for the endpoint.
-    if (method === "POST") return url?.startsWith("/messages") ?? false;
-    if (method !== "GET" && method !== "DELETE") return false;
+    if (method === "POST" && url?.startsWith("/messages")) return true;
+    if (method !== "GET" && method !== "DELETE" && method !== "POST") return false;
     try {
         return new URL(url ?? "", "http://localhost").pathname === endpoint;
     } catch {

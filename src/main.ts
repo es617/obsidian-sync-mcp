@@ -580,7 +580,7 @@ serverOptions.authenticate = async (req: import("http").IncomingMessage) => {
     sessionReaper?.touch(req.headers["mcp-session-id"]);
     return { authenticated: true };
 };
-// fastmcp calls authenticate on POST /mcp and new sessions only; see request-gate.ts for the rest.
+// fastmcp calls authenticate on POST /mcp (after reading the body) and new sessions only; see request-gate.ts.
 gateSessionRoutes(authorize, MCP_ENDPOINT);
 
 const server = new FastMCP(serverOptions);

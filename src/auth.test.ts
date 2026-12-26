@@ -699,3 +699,26 @@ describe("many open sign-in pages", () => {
         assert.ok(validateToken(`Bearer ${access_token}`));
     });
 });
+
+describe("OAuth request bodies", () => {
+    const big = JSON.stringify({ client_name: "x".repeat(100_000), redirect_uris: ["https://app.example.com/callback"] });
+    const headers = { "Content-Type": "application/json" };
+
+    it("over the limit get 413 on every endpoint, with or without a Content-Length", async () => {
+        const { app } = setup();
+        for (const path of ["/oauth/register", "/oauth/approve", "/oauth/token"]) {
+            const declared = await app.request(path, { method: "POST", headers: { ...headers, "Content-Length": String(big.length) }, body: big });
+            assert.equal(declared.status, 413, path);
+            const streamed = await app.request(path, { method: "POST", headers, body: new Blob([big]).stream(), duplex: "half" } as RequestInit);
+            assert.equal(streamed.status, 413, `${path} streamed`);
+        }
+    });
+    it("stop being read at the limit", async () => {
+        const { app } = setup();
+        let sent = 0;
+        const endless = new ReadableStream({ pull(ctrl) { sent += 16384; ctrl.enqueue(new Uint8Array(16384)); } });
+        const resp = await app.request("/oauth/register", { method: "POST", headers, body: endless, duplex: "half" } as RequestInit);
+        assert.equal(resp.status, 413);
+        assert.ok(sent < 256 * 1024, `read ${sent} bytes`);
+    });
+});
