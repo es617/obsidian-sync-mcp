@@ -1,6 +1,7 @@
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
 import { makeDeepLink } from "./deeplink.js";
+import { FRONTMATTER } from "./parse.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
 import { allowedActions, checkWrite, describeWriteScope, type WriteScope } from "./write-scope.js";
@@ -66,10 +67,13 @@ export function applyEdit(existing: string, op: "append" | "prepend" | "replace"
     }
     if (op === "prepend") {
         // Insert after frontmatter if present
-        const fmMatch = existing.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
+        const fmMatch = existing.match(FRONTMATTER);
         if (fmMatch) {
             const afterFm = fmMatch[0].length;
-            return existing.slice(0, afterFm) + newContent + "\n" + existing.slice(afterFm);
+            const fm = fmMatch[0].endsWith("\n")
+                ? fmMatch[0]
+                : fmMatch[0] + (fmMatch[0].includes("\r\n") ? "\r\n" : "\n");
+            return fm + newContent + "\n" + existing.slice(afterFm);
         }
         return newContent + "\n" + existing;
     }
