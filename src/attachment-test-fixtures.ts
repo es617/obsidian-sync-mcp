@@ -1,10 +1,24 @@
 // Shared test fixture for the attachment tests (not a test file itself).
-import { AttachmentExistsError, type VaultBackend, type AttachmentInfo, type WriteOptions } from "./vault-backend.js";
+import { AttachmentExistsError, NoteNotFoundError, type VaultBackend, type AttachmentInfo, type WriteOptions, type NoteWriteOptions } from "./vault-backend.js";
 
-/** In-memory attachment store; only the attachment methods are used here. */
+/** In-memory attachment store, plus a minimal note store for the embed tests. */
 export function memoryAttachments() {
     const files = new Map<string, { data: Uint8Array; ctime: number; mtime: number }>();
+    const notes = new Map<string, string>();
     const vault = {
+        readNote: async (path: string) => notes.get(path) ?? null,
+        writeNote: async (path: string, content: string, options?: NoteWriteOptions) => {
+            if (options?.mode === "update" && !notes.has(path)) throw new NoteNotFoundError(path);
+            notes.set(path, content);
+            return true;
+        },
+        editNote: async (path: string, apply: (content: string) => string) => {
+            const existing = notes.get(path);
+            if (existing === undefined) throw new NoteNotFoundError(path);
+            const next = apply(existing);
+            notes.set(path, next);
+            return next;
+        },
         writeAttachment: async (path: string, data: Uint8Array, { overwrite = false }: WriteOptions = {}) => {
             if (files.has(path) && !overwrite) throw new AttachmentExistsError(path);
             const ctime = files.get(path)?.ctime ?? 1;
@@ -26,5 +40,5 @@ export function memoryAttachments() {
             return f ? { path, size: f.data.byteLength, ctime: f.ctime, mtime: f.mtime } : null;
         },
     } as unknown as VaultBackend;
-    return { vault, files };
+    return { vault, files, notes };
 }

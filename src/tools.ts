@@ -51,7 +51,7 @@ export const NO_REVISIONS_MESSAGE =
     "expected_revision needs CouchDB mode: this vault has no revisions. Nothing was written.";
 
 /** An edit that can't be applied to the note's current text. */
-class EditRefused extends Error {}
+export class EditRefused extends Error {}
 
 /** Apply one edit_note operation to a note's text; throws EditRefused when it can't be applied. */
 export function applyEdit(existing: string, op: "append" | "prepend" | "replace", newContent: string, oldText?: string): string {
