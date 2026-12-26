@@ -1,14 +1,14 @@
-import { readFile, writeFile, unlink, mkdir, stat, lstat, realpath, rename, link, copyFile } from "fs/promises";
+import { readFile, writeFile, unlink, mkdir, stat, lstat, realpath, rename, link, copyFile, chmod, access, utimes } from "fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "path";
 import { realpathSync, constants } from "fs";
 import { glob } from "fs/promises";
+import { randomBytes } from "crypto";
 import { parseFrontmatterAndLinks } from "./parse.js";
 import { validateNotePath, isValidNotePath } from "./note-path.js";
 import { validateAttachmentPath, isValidAttachmentPath } from "./attachment-path.js";
 import { hiddenWriteMessage, AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions } from "./vault-backend.js";
-
-// Not defined on Windows, which has no symlinks a non-admin can create anyway.
-const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+import { KeyedLock } from "./keyed-lock.js";
+import { fold } from "./write-scope.js";
 
 export class LocalVault implements VaultBackend {
     private root: string;
@@ -19,6 +19,12 @@ export class LocalVault implements VaultBackend {
     private refuseSymlinkWrites: boolean;
     private hideSymlinks: boolean;
     private isShown: (path: string) => boolean;
+    /**
+     * Per-note lock (see lockKey): makes an edit's read and write one step,
+     * and orders it against this server's writes, deletes and moves of the
+     * note. Other programs (Obsidian, sync tools) don't take it.
+     */
+    private noteLock = new KeyedLock();
 
     /**
      * `refuseSymlinkWrites`: refuse to write, delete or move through a symlink
@@ -147,6 +153,17 @@ export class LocalVault implements VaultBackend {
         return true;
     }
 
+    /**
+     * The lock key of a note at `real` (from safePath): its vault-relative
+     * path, folded, so two spellings of one file on a case-insensitive file
+     * system share a lock (on a case-sensitive one, two notes that differ
+     * only in case share it too, which only orders them). A note reached
+     * through a symlink shares its target's key.
+     */
+    private lockKey(real: string): string {
+        return fold(relative(this.root, real).split(sep).join("/"));
+    }
+
     private isValidKind(rel: string, kind: "note" | "attachment"): boolean {
         const path = rel.split(sep).join("/");
         return kind === "note" ? isValidNotePath(path) : isValidAttachmentPath(path);
@@ -221,31 +238,107 @@ export class LocalVault implements VaultBackend {
 
     async writeNote(path: string, content: string, { mode = "upsert" }: NoteWriteOptions = {}): Promise<boolean> {
         const fullPath = await this.writePath(path, "note");
-        // O_EXCL refuses an existing file and a missing O_CREAT refuses a
-        // missing one, each in the same step as the write.
-        const flag =
-            mode === "create" ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
-            : mode === "update" ? constants.O_WRONLY | constants.O_TRUNC
-            : "w";
+        return await this.noteLock.run([this.lockKey(fullPath)], () => this.writeNoteUnlocked(path, fullPath, content, mode));
+    }
+
+    /** The caller holds the note's lock. */
+    private async writeNoteUnlocked(path: string, fullPath: string, content: string, mode: "upsert" | "create" | "update"): Promise<boolean> {
         try {
             if (mode !== "update") await mkdir(dirname(fullPath), { recursive: true });
-            await writeFile(fullPath, content, { encoding: "utf-8", flag });
-            return true;
-        } catch (e: any) {
-            if (mode === "create" && e.code === "EEXIST") throw new NoteExistsError(path);
-            if (mode === "update" && e.code === "ENOENT") throw new NoteNotFoundError(path);
+        } catch {
             return false;
+        }
+        const result = await this.replaceFile(fullPath, content, mode);
+        if (result === "exists") throw new NoteExistsError(path);
+        if (result === "missing") throw new NoteNotFoundError(path);
+        return result === "written";
+    }
+
+    async editNote(path: string, apply: (content: string) => string): Promise<string | false> {
+        // Read first, as readNote: a note hidden by hideSymlinks is missing, not refused.
+        if ((await this.readPath(path, "note")) === null) throw new NoteNotFoundError(path);
+        const fullPath = await this.writePath(path, "note");
+        return await this.noteLock.run([this.lockKey(fullPath)], async () => {
+            let existing: string;
+            try {
+                existing = await readFile(fullPath, "utf-8");
+            } catch {
+                throw new NoteNotFoundError(path);
+            }
+            const content = apply(existing);
+            // "update": a note another program deleted since the read isn't recreated.
+            return (await this.writeNoteUnlocked(path, fullPath, content, "update")) ? content : false;
+        });
+    }
+
+    /**
+     * Write `data` to `fullPath` (from safePath) through a hidden temporary
+     * file in the same folder, put in place in one step, so a reader (this
+     * server, Obsidian, a sync tool) sees the old file or the new one, never
+     * part of either. rename never follows a symlink at `fullPath`: it
+     * replaces it. The new file keeps the old one's permissions (and on macOS
+     * its creation time), and an old file this process may not write is
+     * refused, as an in-place write would be. Modes as in NoteWriteOptions:
+     * - "upsert": renamed over whatever is there.
+     * - "create": "exists" when a file is there; moveNoReplace puts it in
+     *   place, so a file another program created meanwhile is kept.
+     * - "update": "missing" when no file is there. Checked before the
+     *   temporary file is written, so a delete by another program during
+     *   that write is undone.
+     * "failed": nothing was written. The temporary file never outlives the call.
+     */
+    private async replaceFile(fullPath: string, data: string | Uint8Array, mode: "upsert" | "create" | "update"): Promise<"written" | "exists" | "missing" | "failed"> {
+        // A dot-file ending in .tmp is neither a note nor an attachment, so the
+        // watcher, the listings and Obsidian skip it.
+        const temp = join(dirname(fullPath), `.${randomBytes(6).toString("hex")}.obsidian-mcp.tmp`);
+        let old;
+        try {
+            old = await stat(fullPath);
+        } catch (e: any) {
+            if (e.code !== "ENOENT") return "failed";
+        }
+        if (mode === "create" && old) return "exists";
+        if (mode === "update" && !old) return "missing";
+        let renamed = false;
+        try {
+            // "wx": never write into a file that happens to have the temporary name.
+            await writeFile(temp, data, { flag: "wx" });
+            if (old) {
+                await access(fullPath, constants.W_OK);
+                await chmod(temp, old.mode & 0o7777);
+                // macOS lowers a file's creation time to an mtime set before
+                // it, so the old one carries over; other systems can't set it.
+                if (process.platform === "darwin") {
+                    const now = new Date();
+                    await utimes(temp, now, old.birthtime).then(() => utimes(temp, now, now)).catch(() => {});
+                }
+            }
+            if (mode === "create") {
+                const result = await this.moveNoReplace(temp, fullPath, fullPath);
+                if (result === "exists") return "exists";
+                return result === "failed" ? "failed" : "written";
+            }
+            await rename(temp, fullPath);
+            renamed = true;
+            return "written";
+        } catch {
+            return "failed";
+        } finally {
+            // Already gone after a move; left behind by a failure or a copying move.
+            if (!renamed) await unlink(temp).catch(() => {});
         }
     }
 
     async deleteNote(path: string): Promise<boolean> {
         const fullPath = await this.writePath(path, "note");
-        try {
-            await unlink(fullPath);
-            return true;
-        } catch {
-            return false;
-        }
+        return await this.noteLock.run([this.lockKey(fullPath)], async () => {
+            try {
+                await unlink(fullPath);
+                return true;
+            } catch {
+                return false;
+            }
+        });
     }
 
     /** True when both paths name the same file (same device and inode). */
@@ -315,6 +408,10 @@ export class LocalVault implements VaultBackend {
     async moveNote(from: string, to: string): Promise<boolean> {
         const fromPath = await this.writePath(from, "note");
         const toPath = await this.writePath(to, "note");
+        return await this.noteLock.run([this.lockKey(fromPath), this.lockKey(toPath)], () => this.moveNoteUnlocked(from, to, fromPath, toPath));
+    }
+
+    private async moveNoteUnlocked(from: string, to: string, fromPath: string, toPath: string): Promise<boolean> {
         if (fromPath === toPath) {
             // Same file: a no-op, or a case-only rename on a case-insensitive
             // filesystem, where toPath is the realpath and has the old case.
@@ -396,18 +493,12 @@ export class LocalVault implements VaultBackend {
     async writeAttachment(path: string, data: Uint8Array, { overwrite = false }: WriteOptions = {}): Promise<boolean> {
         const fullPath = await this.writePath(path, "attachment", { noSymlink: true });
         if (!(await this.mkdirChecked(path, fullPath))) return false;
-        try {
-            // O_EXCL fails if the file exists, in the same step as the create,
-            // so two concurrent creates can't both succeed. O_NOFOLLOW refuses
-            // a symlink put in place since safePath checked.
-            const flag = constants.O_WRONLY | constants.O_CREAT | (overwrite ? constants.O_TRUNC : constants.O_EXCL) | NOFOLLOW;
-            await writeFile(fullPath, data, { flag });
-            return true;
-        } catch (e: any) {
-            if (e.code === "EEXIST") throw new AttachmentExistsError(path);
-            if (e.code === "ELOOP") throw new Error(`Refusing to modify a symlink: ${path}`);
-            return false;
-        }
+        // Without overwrite, moveNoReplace refuses an existing file in the same
+        // step as the create, so two concurrent creates can't both succeed. A
+        // symlink put in place since safePath checked is replaced, not followed.
+        const result = await this.replaceFile(fullPath, data, overwrite ? "upsert" : "create");
+        if (result === "exists") throw new AttachmentExistsError(path);
+        return result === "written";
     }
 
     async deleteAttachment(path: string): Promise<boolean> {

@@ -31,6 +31,7 @@ export function readOnlyVault(inner: VaultBackend): VaultBackend {
         catchUp: inner.catchUp?.bind(inner),
         writeNote: deny,
         updateNote: inner.updateNote ? deny : undefined,
+        editNote: inner.editNote ? deny : undefined,
         deleteNote: deny,
         moveNote: deny,
         writeAttachment: deny,

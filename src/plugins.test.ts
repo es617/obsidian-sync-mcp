@@ -582,6 +582,12 @@ function recordingBackend(revisions = true, text = "start") {
             writes.push(`update ${p} ${JSON.stringify(next)}`);
             return { content: next, revision: "2-a", attempts: 1 };
         };
+    } else {
+        backend.editNote = async (p: string, apply: (c: string) => string) => {
+            const next = apply(text);
+            writes.push(`edit ${p} ${JSON.stringify(next)}`);
+            return next;
+        };
     }
     return { backend, writes };
 }
@@ -722,7 +728,7 @@ describe("plugin answers match the built-in tools", () => {
     });
 
     it("local mode: a write the backend doesn't confirm reads the same, and nothing throws", async () => {
-        const backend: any = { readNote: async () => "text", writeNote: async () => false, deleteNote: async () => false, moveNote: async () => false };
+        const backend: any = { readNote: async () => "text", writeNote: async () => false, editNote: async () => false, deleteNote: async () => false, moveNote: async () => false };
         const call = await both(backend);
         for (const [[bt, bargs], [pt, pargs]] of [
             [["edit_note", { path: "a.md", content: "x" }], ["add_task", { path: "a.md", task: "x" }]],

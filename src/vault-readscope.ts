@@ -67,6 +67,12 @@ export function readScopedVault(inner: VaultBackend, scope: ReadScope): VaultBac
                 return inner.updateNote!(path, apply, options);
             }
             : undefined,
+        editNote: inner.editNote
+            ? async (path, apply) => {
+                if (!visible(path)) throw new NoteNotFoundError(path);
+                return inner.editNote!(path, apply);
+            }
+            : undefined,
         deleteNote: async (path) => { requireVisible(path); return inner.deleteNote(path); },
         moveNote: async (from, to) => { requireVisible(from, to); return inner.moveNote(from, to); },
         writeAttachment: async (path, data, options) => { requireVisible(path); return inner.writeAttachment(path, data, options); },

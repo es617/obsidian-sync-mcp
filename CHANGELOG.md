@@ -10,6 +10,9 @@
 - `WRITE_FOLDERS` compares folder names as matched when it looks for the most specific entry. Only entries whose length changes when case or trailing dots and spaces are ignored are affected: the less specific one could win.
 - `WRITE_FOLDERS` recognizes more spellings of accented letters as the same folder (some Greek letters with two accents were missed).
 
+### Fixes
+- **Concurrent edits of one note in local mode no longer lose updates**, and notes and attachments are written atomically (a hidden temporary file renamed into place), so readers never see a half-written file. Outside macOS, a note rewritten by the server gets a new file creation time.
+
 ## 0.15.3
 
 ### Security

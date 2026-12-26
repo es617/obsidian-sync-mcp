@@ -116,6 +116,8 @@ interface VaultBackend {
 
 ### LocalVault (`src/vault-local.ts`)
 - `safePath()` resolves symlinks and blocks traversal
+- Per-note `KeyedLock` keyed by the folded real path: `editNote()` reads and writes under it, and writes, deletes and moves take it too
+- Writes go to a hidden `.<random>.obsidian-mcp.tmp` file in the same folder, renamed into place (or linked, for a create)
 - `listNotesWithMtime()` uses glob + stat in parallel
 - Filters `.obsidian/` directory
 

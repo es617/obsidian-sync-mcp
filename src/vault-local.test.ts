@@ -1,12 +1,13 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile, mkdir, unlink, readFile, readdir, chmod, stat } from "fs/promises";
+import { mkdtemp, rm, writeFile, mkdir, unlink, readFile, readdir, chmod, stat, lstat } from "fs/promises";
 import { watch, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { LocalVault } from "./vault-local.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError } from "./vault-backend.js";
 import { SearchIndex } from "./search.js";
+import { editNoteChecked } from "./tools.js";
 
 let tmpDir: string;
 let vault: LocalVault;
@@ -881,5 +882,147 @@ describe("refuseSymlinkWrites (set when WRITE_FOLDERS is)", () => {
         assert.equal(await strict.writeNote("MCP/plain.md", "x", { mode: "create" }), true);
         assert.equal(await strict.moveNote("MCP/plain.md", "MCP/deep/plain.md"), true);
         assert.equal(await strict.deleteNote("MCP/deep/plain.md"), true);
+    });
+});
+
+describe("concurrent writes of one note", () => {
+    let root: string;
+    let local: LocalVault;
+    const index = new SearchIndex();
+    // Large enough that a write takes several syscalls, so a reader could see part of it.
+    const seed = "# Head\n\n## Section\n" + "filler line\n".repeat(20_000);
+    const edit = (path: string, apply: (c: string) => string) => editNoteChecked(local, index, null, path, apply);
+    const tempFiles = async (dir: string) => (await readdir(dir)).filter((f) => f.endsWith(".tmp"));
+    before(async () => {
+        root = await mkdtemp(join(tmpdir(), "vault-concurrent-"));
+        local = new LocalVault(root);
+    });
+    after(async () => {
+        await rm(root, { recursive: true, force: true });
+    });
+
+    it("every concurrent edit lands, and a reader never sees a partial note", async () => {
+        await local.writeNote("busy.md", seed);
+        let reading = true;
+        const seen: string[] = [];
+        const reader = (async () => {
+            while (reading) {
+                const text = await readFile(join(root, "busy.md"), "utf-8");
+                // The seed, then whole appended lines and nothing else.
+                if (!text.startsWith(seed) || !/^(- line \d+\n)*$/.test(text.slice(seed.length))) seen.push(text.slice(-40));
+            }
+        })();
+        const answers = await Promise.all(Array.from({ length: 50 }, (_, i) => edit("busy.md", (c) => c + `- line ${i}\n`)));
+        reading = false;
+        await reader;
+        assert.deepEqual(answers.filter((a) => "refused" in a), []);
+        const text = await readFile(join(root, "busy.md"), "utf-8");
+        for (let i = 0; i < 50; i++) assert.ok(text.includes(`- line ${i}\n`), `line ${i} landed`);
+        assert.equal(text.length, seed.length + answers.reduce((n, _, i) => n + `- line ${i}\n`.length, 0));
+        assert.deepEqual(seen, [], "partial or torn reads");
+        assert.deepEqual(await tempFiles(root), []);
+    });
+
+    it("a reader sees each write whole: the old note or the new one", async () => {
+        const versions = Array.from({ length: 50 }, (_, i) => seed + `- version ${i}\n`);
+        await local.writeNote("whole.md", versions[0]);
+        let reading = true;
+        let reads = 0;
+        const torn: number[] = [];
+        const reader = (async () => {
+            while (reading) {
+                const text = await readFile(join(root, "whole.md"), "utf-8");
+                reads++;
+                if (!versions.includes(text)) torn.push(text.length);
+            }
+        })();
+        for (const v of versions) await local.writeNote("whole.md", v);
+        reading = false;
+        await reader;
+        assert.ok(reads > 0);
+        assert.deepEqual(torn, [], `${torn.length} of ${reads} reads saw part of a note`);
+    });
+
+    it("concurrent replaces of distinct placeholders all land", async () => {
+        await local.writeNote("tasks.md", Array.from({ length: 20 }, (_, i) => `- [ ] task ${i}`).join("\n") + "\n");
+        const answers = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+            edit("tasks.md", (c) => c.replace(`- [ ] task ${i}\n`, `- [x] task ${i}\n`))));
+        assert.deepEqual(answers.filter((a) => "refused" in a), []);
+        assert.equal(await local.readNote("tasks.md"), Array.from({ length: 20 }, (_, i) => `- [x] task ${i}`).join("\n") + "\n");
+    });
+
+    it("two spellings of one note on a case-insensitive filesystem share its lock", async (t) => {
+        await local.writeNote("Mixed/Café.md", "start\n");
+        const spellings = ["Mixed/Café.md", "mixed/café.md", "MIXED/CAFÉ.md", "Mixed/Café.md"];
+        if (!spellings.every((s) => existsSync(join(root, s)))) return t.skip("case- or normalization-sensitive filesystem");
+        const answers = await Promise.all(Array.from({ length: 40 }, (_, i) => edit(spellings[i % spellings.length], (c) => c + `- ${i}\n`)));
+        assert.deepEqual(answers.filter((a) => "refused" in a), []);
+        const text = await local.readNote("Mixed/Café.md");
+        for (let i = 0; i < 40; i++) assert.ok(text!.includes(`- ${i}\n`), `edit ${i} landed`);
+    });
+
+    it("a note and a symlink to it share a lock", async () => {
+        const { symlink } = await import("fs/promises");
+        await local.writeNote("target.md", "start\n");
+        await symlink("target.md", join(root, "link.md"));
+        const answers = await Promise.all(Array.from({ length: 20 }, (_, i) => edit(i % 2 ? "link.md" : "target.md", (c) => c + `- ${i}\n`)));
+        assert.deepEqual(answers.filter((a) => "refused" in a), []);
+        const text = await readFile(join(root, "target.md"), "utf-8");
+        for (let i = 0; i < 20; i++) assert.ok(text.includes(`- ${i}\n`), `edit ${i} landed`);
+        assert.ok((await lstat(join(root, "link.md"))).isSymbolicLink(), "still a symlink: written through, not replaced");
+    });
+
+    it("edits racing a delete land before it or answer not found, and never recreate the note", async () => {
+        await local.writeNote("doomed.md", seed);
+        const edits = Array.from({ length: 20 }, (_, i) => edit("doomed.md", (c) => c + `- line ${i}\n`));
+        const deleted = local.deleteNote("doomed.md");
+        const later = Array.from({ length: 20 }, (_, i) => edit("doomed.md", (c) => c + `- late ${i}\n`));
+        const answers = await Promise.all([...edits, ...later]);
+        assert.equal(await deleted, true);
+        for (const a of answers) if ("refused" in a) assert.equal(a.refused, "Note not found: doomed.md");
+        assert.equal(existsSync(join(root, "doomed.md")), false);
+        assert.deepEqual(await tempFiles(root), []);
+    });
+
+    it("edits racing a move land in the moved note or answer not found", async () => {
+        await local.writeNote("from.md", seed);
+        const answers = await Promise.all([
+            ...Array.from({ length: 10 }, (_, i) => edit("from.md", (c) => c + `- line ${i}\n`)),
+            local.moveNote("from.md", "moved/to.md").then((ok) => ({ moved: ok })),
+            ...Array.from({ length: 10 }, (_, i) => edit("from.md", (c) => c + `- line ${10 + i}\n`)),
+        ]);
+        assert.deepEqual(answers[10], { moved: true });
+        assert.equal(existsSync(join(root, "from.md")), false, "no edit recreated the source");
+        const text = await readFile(join(root, "moved/to.md"), "utf-8");
+        assert.ok(text.startsWith(seed));
+        answers.forEach((a: any, i) => {
+            if (i === 10) return;
+            const n = i < 10 ? i : i - 1;
+            if ("refused" in a) assert.equal(a.refused, "Note not found: from.md");
+            else assert.ok(text.includes(`- line ${n}\n`), `edit ${n} answered saved but is missing`);
+        });
+    });
+
+    it("a write keeps the note's creation time on macOS", { skip: process.platform !== "darwin" && "only macOS lets it be set" }, async () => {
+        await local.writeNote("born.md", "v1");
+        const born = (await stat(join(root, "born.md"))).birthtimeMs;
+        await new Promise((r) => setTimeout(r, 20));
+        await local.writeNote("born.md", "v2");
+        await edit("born.md", (c) => c + "!");
+        const s = await stat(join(root, "born.md"));
+        assert.equal(await readFile(join(root, "born.md"), "utf-8"), "v2!");
+        assert.ok(Math.abs(s.birthtimeMs - born) < 1, `creation time ${s.birthtimeMs} vs ${born}`);
+        assert.ok(s.mtimeMs > born, "modification time is now");
+    });
+
+    it("a write keeps the note's permissions and refuses a note it may not write", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "no POSIX permissions to check" }, async () => {
+        await local.writeNote("perm.md", "v1");
+        await chmod(join(root, "perm.md"), 0o640);
+        assert.equal(await local.writeNote("perm.md", "v2"), true);
+        assert.equal((await stat(join(root, "perm.md"))).mode & 0o777, 0o640);
+        await chmod(join(root, "perm.md"), 0o444);
+        assert.equal(await local.writeNote("perm.md", "v3"), false);
+        assert.equal(await readFile(join(root, "perm.md"), "utf-8"), "v2");
+        assert.deepEqual(await tempFiles(root), []);
     });
 });

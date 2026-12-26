@@ -253,6 +253,7 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
             getAttachmentInfo: [[(p) => vault.getAttachmentInfo(p), notFound]],
             writeNote: [[(p) => vault.writeNote(p, "x"), denied]],
             updateNote: [[(p) => vault.updateNote(p, (t: string) => t), async (call) => { await assert.rejects(call, NoteNotFoundError); }]],
+            editNote: [[(p) => vault.editNote(p, (t: string) => t), async (call) => { await assert.rejects(call, NoteNotFoundError); }]],
             deleteNote: [[(p) => vault.deleteNote(p), denied]],
             moveNote: [[(p) => vault.moveNote(p, "Public/c"), denied], [(p) => vault.moveNote("Public/c", p), denied]],
             writeAttachment: [[(p) => vault.writeAttachment(p, PNG), denied]],

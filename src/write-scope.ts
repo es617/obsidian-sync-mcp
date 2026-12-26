@@ -176,7 +176,7 @@ export function governingRules<R extends { folder: string }>(path: string, rules
  * single code point in one case only ('ΐ'), so NFC first would keep their
  * spellings apart.
  */
-function fold(s: string): string {
+export function fold(s: string): string {
     return s
         .normalize("NFD")
         .toLowerCase()

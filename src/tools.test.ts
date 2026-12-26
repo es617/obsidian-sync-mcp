@@ -1,6 +1,7 @@
 import { test, describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir } from "fs/promises";
+import { unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { LocalVault } from "./vault-local.js";
@@ -233,7 +234,7 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
             assert.ok(tool, `${name} registered`);
             return tool.execute(tool.parameters.parse(args), {});
         };
-        return { vault, call, tools, searchIndex };
+        return { vault, call, tools, searchIndex, root };
     }
 
     it("unset: every write works as before, and descriptions carry no scope note", async () => {
@@ -405,16 +406,15 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
     });
 
     it("edit_note: a note deleted between read and write is not recreated", async () => {
-        const { vault, call } = await setup("MCP");
+        const { vault, call, root } = await setup("MCP");
         await vault.writeNote("MCP/a.md", "a");
-        const readNote = vault.readNote.bind(vault);
-        vault.readNote = async (p: string) => {
-            const content = await readNote(p);
-            await vault.deleteNote(p);
-            return content;
-        };
+        // Another program deletes it while the edit is applied.
+        const editNote = vault.editNote.bind(vault);
+        vault.editNote = (p, apply) => editNote(p, (c) => {
+            unlinkSync(join(root, p));
+            return apply(c);
+        });
         assert.equal(await call("edit_note", { path: "MCP/a.md", content: "more" }), "Note not found: MCP/a.md");
-        vault.readNote = readNote;
         assert.equal(await vault.readNote("MCP/a.md"), null);
     });
 

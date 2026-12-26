@@ -56,7 +56,8 @@ export interface PluginVault {
      * must return a string and may run more than once (CouchDB retries), so it
      * must have no side effects. In CouchDB mode edits queued on one note are
      * written together, so the text `apply` gets can already hold other
-     * callers' edits, and so can the text returned.
+     * callers' edits, and so can the text returned. In local mode edits of one
+     * note take turns.
      */
     editNote(path: string, apply: (content: string) => string): Promise<string>;
     deleteNote(path: string): Promise<void>;

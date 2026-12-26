@@ -150,9 +150,10 @@ export interface Refused {
  * applied to the text it was read with and written only if the note is still
  * at that revision (or at `expectedRevision`); when another writer got in
  * between, `apply` runs again on the new text, so it must have no side
- * effects. In local mode the note is read, changed and written back, never
- * recreating a note deleted in between. `apply` throws EditRefused to refuse
- * with its message; any other throw propagates. Updates the search index.
+ * effects. In local mode the note is read, changed and written back under
+ * its lock (LocalVault.editNote), never recreating a note deleted in
+ * between. `apply` throws EditRefused to refuse with its message; any other
+ * throw propagates. Updates the search index.
  */
 export async function editNoteChecked(
     vault: VaultBackend,
@@ -181,24 +182,15 @@ export async function editNoteChecked(
         }
     }
     if (expectedRevision !== undefined) return { refused: NO_REVISIONS_MESSAGE };
-    const existing = await vault.readNote(path);
-    if (existing === null) return { refused: `Note not found: ${path}` };
-    let content: string;
+    let content: string | false;
     try {
-        content = apply(existing);
+        content = await vault.editNote!(path, apply);
     } catch (err) {
         if (err instanceof EditRefused) return { refused: err.message };
-        throw err;
-    }
-    let ok: boolean;
-    try {
-        // "update": a note deleted since it was read isn't recreated.
-        ok = await vault.writeNote(path, content, { mode: "update" });
-    } catch (err) {
         if (err instanceof NoteNotFoundError) return { refused: `Note not found: ${path}` };
         throw err;
     }
-    if (!ok) return { refused: `Failed to edit note: ${path}` };
+    if (content === false) return { refused: `Failed to edit note: ${path}` };
     searchIndex.update(path, content, Date.now());
     return { content };
 }
