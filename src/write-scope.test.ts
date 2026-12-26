@@ -163,7 +163,7 @@ test("parseWriteFolders: root spellings, spaces around ':' and repeated permissi
 test("parseWriteFolders: error messages name the entry and suggest a fix", () => {
     assert.throws(
         () => parseWriteFolders("MCP, Raw:creat"),
-        { message: "WRITE_FOLDERS: unknown permission 'creat' in 'Raw:creat'. Use create, update, delete, joined with '+' (e.g. 'Raw:create+update')." },
+        { message: "WRITE_FOLDERS: unknown permission 'creat' in 'Raw:creat'. Use create, update, delete, joined with '+' (e.g. 'Raw:create+update'), or none." },
     );
     assert.throws(() => parseWriteFolders(" :create"), { message: "WRITE_FOLDERS: ':create' has no folder. Use '/' for the vault root." });
     assert.throws(() => parseWriteFolders("/MCP,MCP/"), { message: "WRITE_FOLDERS: 'MCP' is listed more than once." });

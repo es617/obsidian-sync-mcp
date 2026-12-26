@@ -8,9 +8,10 @@
 //   update  change an existing file (overwrite, edit)
 //   delete  remove a file (incl. a move source)
 //
-// A folder listed without permissions gets all three. Reads are never
-// restricted. When WRITE_FOLDERS is set, paths outside every listed folder are
-// read-only; `/` stands for the vault root. The most specific folder wins.
+// A folder listed without permissions gets all three, and `folder:none` gets
+// none of them (readable, never written). When WRITE_FOLDERS is set, paths
+// outside every listed folder are read-only; `/` stands for the vault root. The
+// most specific folder wins.
 
 export type WriteAction = "create" | "update" | "delete";
 export const WRITE_ACTIONS: readonly WriteAction[] = ["create", "update", "delete"];
@@ -27,6 +28,55 @@ export type WriteScope = readonly WriteRule[] | null;
 const ALL: ReadonlySet<WriteAction> = new Set(WRITE_ACTIONS);
 const NONE: ReadonlySet<WriteAction> = new Set();
 
+/** The permission that grants nothing, in WRITE_FOLDERS and READ_FOLDERS. */
+export const NO_ACCESS = "none";
+
+/** One `folder[:permissions]` entry; `perms` is null when it has no colon. */
+export interface FolderEntry {
+    /** Vault-relative folder without leading/trailing slashes; "" is the vault root. */
+    folder: string;
+    /** The folder as written, for messages. */
+    rawFolder: string;
+    entry: string;
+    perms: string[] | null;
+}
+
+/**
+ * Split a comma-separated list of `folder[:perm+perm]` entries, the syntax
+ * WRITE_FOLDERS and READ_FOLDERS share. Throws, naming `variable`, on an entry
+ * without a folder, a folder listed twice or one that can never match. What
+ * the permissions mean is up to the caller, through `check`, which runs before
+ * the duplicate check.
+ */
+export function parseFolderEntries(variable: string, raw: string, check: (entry: FolderEntry) => void): FolderEntry[] {
+    const entries: FolderEntry[] = [];
+    const seen = new Map<string, string>();
+    for (const entry of raw.split(",").map((e) => e.trim()).filter(Boolean)) {
+        // Obsidian forbids ':' in file and folder names, so it can't be part of a folder.
+        const colon = entry.lastIndexOf(":");
+        const rawFolder = (colon === -1 ? entry : entry.slice(0, colon)).trim();
+        const folder = rawFolder.replace(/^\/+|\/+$/g, "");
+        if (rawFolder === "") {
+            throw new Error(`${variable}: '${entry}' has no folder. Use '/' for the vault root.`);
+        }
+        const shape = folderShapeProblem(folder);
+        if (shape) throw new Error(`${variable}: '${entry}' ${shape}.`);
+        const perms = colon === -1 ? null : entry.slice(colon + 1).split("+").map((p) => p.trim());
+        const parsed = { folder, rawFolder, entry, perms };
+        check(parsed);
+        // Case variants name one folder on LiveSync, macOS and Windows, so they count as duplicates.
+        const key = fold(folder);
+        const earlier = seen.get(key);
+        if (earlier !== undefined) {
+            const why = earlier === folder ? "" : ` (also as '${earlier}'; folder names are compared ignoring case)`;
+            throw new Error(`${variable}: '${folder || "/"}' is listed more than once${why}.`);
+        }
+        seen.set(key, folder);
+        entries.push(parsed);
+    }
+    return entries;
+}
+
 /**
  * Parse the WRITE_FOLDERS env var. Unset or empty means unrestricted (null).
  * Throws on an unknown permission or a folder listed twice, so a typo can't
@@ -34,47 +84,32 @@ const NONE: ReadonlySet<WriteAction> = new Set();
  */
 export function parseWriteFolders(raw: string | undefined): WriteScope {
     if (raw === undefined) return null;
-    const rules: WriteRule[] = [];
-    const seen = new Map<string, string>();
-    for (const entry of raw.split(",").map((e) => e.trim()).filter(Boolean)) {
-        // Obsidian forbids ':' in file and folder names, so it can't be part of a folder.
-        const colon = entry.lastIndexOf(":");
-        const rawFolder = colon === -1 ? entry : entry.slice(0, colon);
-        const folder = rawFolder.trim().replace(/^\/+|\/+$/g, "");
-        if (folder === "" && rawFolder.trim() === "") {
-            throw new Error(`WRITE_FOLDERS: '${entry}' has no folder. Use '/' for the vault root.`);
+    const entries = parseFolderEntries("WRITE_FOLDERS", raw, ({ perms, entry, rawFolder }) => {
+        if (perms === null) return;
+        if (perms.length > 1 && perms.includes(NO_ACCESS)) {
+            throw new Error(`WRITE_FOLDERS: '${NO_ACCESS}' in '${entry}' can't be combined with other permissions.`);
         }
-        const shape = folderShapeProblem(folder);
-        if (shape) throw new Error(`WRITE_FOLDERS: '${entry}' ${shape}.`);
-        let allow = ALL;
-        if (colon !== -1) {
-            const perms = entry.slice(colon + 1).split("+").map((p) => p.trim());
-            for (const p of perms) {
-                if (!(WRITE_ACTIONS as readonly string[]).includes(p)) {
-                    throw new Error(
-                        `WRITE_FOLDERS: unknown permission '${p}' in '${entry}'. ` +
-                        `Use ${WRITE_ACTIONS.join(", ")}, joined with '+' (e.g. '${rawFolder.trim()}:create+update').`,
-                    );
-                }
+        for (const p of perms) {
+            if (p !== NO_ACCESS && !(WRITE_ACTIONS as readonly string[]).includes(p)) {
+                throw new Error(
+                    `WRITE_FOLDERS: unknown permission '${p}' in '${entry}'. ` +
+                    `Use ${WRITE_ACTIONS.join(", ")}, joined with '+' (e.g. '${rawFolder}:create+update'), or ${NO_ACCESS}.`,
+                );
             }
-            allow = new Set(perms as WriteAction[]);
         }
-        // Case variants name one folder on LiveSync, macOS and Windows, so they count as duplicates.
-        const key = fold(folder);
-        const earlier = seen.get(key);
-        if (earlier !== undefined) {
-            const why = earlier === folder ? "" : ` (also as '${earlier}'; folder names are compared ignoring case)`;
-            throw new Error(`WRITE_FOLDERS: '${folder || "/"}' is listed more than once${why}.`);
-        }
-        seen.set(key, folder);
-        rules.push({ folder, allow });
-    }
-    return rules.length > 0 ? rules : null;
+    });
+    if (entries.length === 0) return null;
+    return entries.map(({ folder, perms }) => ({
+        folder,
+        allow: perms === null ? ALL : perms[0] === NO_ACCESS ? NONE : new Set(perms as WriteAction[]),
+    }));
 }
 
 /** Why a configured folder can never match a path, or null when it's fine. */
 function folderShapeProblem(folder: string): string | null {
     if (folder.includes("\\")) return "uses a backslash; separate folders with '/'";
+    // 'Private:none:none' would otherwise name a folder 'Private:none' and leave Private as it was.
+    if (folder.includes(":")) return "has a ':' in the folder name, which Obsidian doesn't allow";
     const segments = folder === "" ? [] : folder.split("/");
     if (segments.some((s) => s === "" || s === "." || s === "..")) return "has an empty, '.' or '..' folder segment";
     return null;
@@ -88,7 +123,7 @@ function folderShapeProblem(folder: string): string | null {
  * a conservative second line: if one ever got through, it would be judged by
  * the folder it names on Windows, not by the root rule.
  */
-function normalizePath(path: string): string | null {
+export function normalizePath(path: string): string | null {
     const normalized = path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\//, "");
     // Backends reject traversal too; deny here so the scope check can't be reasoned around.
     const segments = normalized.split("/");
@@ -96,31 +131,58 @@ function normalizePath(path: string): string | null {
     return segments.filter((s) => s !== ".").join("/");
 }
 
+/** Whether `path` (a file or folder) is below `folder`. */
 function contains(folder: string, path: string): boolean {
     return folder === "" || path.startsWith(folder + "/");
 }
 
-function mostSpecific(rules: readonly WriteRule[], path: string, key: (s: string) => string): WriteRule | null {
+function mostSpecific<R extends { folder: string }>(rules: readonly R[], path: string, key: (s: string) => string): R | null {
     const p = key(path);
-    let best: WriteRule | null = null;
+    let best: R | null = null;
+    // Lengths are compared as matched: folding can change them ('A...' folds to 'a').
+    let bestLength = -1;
     for (const rule of rules) {
-        if (contains(key(rule.folder), p) && (!best || rule.folder.length > best.folder.length)) best = rule;
+        const folder = key(rule.folder);
+        if (contains(folder, p) && folder.length > bestLength) {
+            best = rule;
+            bestLength = folder.length;
+        }
     }
     return best;
 }
 
+/** Whether `folder` is `parent` or below it, compared ignoring case. */
+export function folderWithin(folder: string, parent: string): boolean {
+    return fold(folder) === fold(parent) || contains(fold(parent), fold(folder));
+}
+
 /**
- * Fold a path the way case-insensitive targets compare it: NFC, then case
- * (lower-upper-lower, so pairs like 'ſ'/'s' and 'ẞ'/'ß' meet: 'ẞ' has no
+ * The rules governing `path`, looked up as spelled and case-folded (see
+ * resolve). Null for traversal. Folded matching is looser, so `folded` is set
+ * whenever `exact` is.
+ */
+export function governingRules<R extends { folder: string }>(path: string, rules: readonly R[]): { exact: R | null; folded: R | null } | null {
+    const normalized = normalizePath(path);
+    if (normalized === null) return null;
+    return { exact: mostSpecific(rules, normalized, (s) => s), folded: mostSpecific(rules, normalized, fold) };
+}
+
+/**
+ * Fold a path the way case-insensitive targets compare it: Unicode form, then
+ * case (lower-upper-lower, so pairs like 'ſ'/'s' and 'ẞ'/'ß' meet: 'ẞ' has no
  * upper case of its own, so upper-then-lower alone keeps it apart from 'ß'),
  * and without the trailing dots and spaces Windows strips from each name.
+ * Accents are taken apart first and put together last: some letters have a
+ * single code point in one case only ('ΐ'), so NFC first would keep their
+ * spellings apart.
  */
 function fold(s: string): string {
     return s
-        .normalize("NFC")
+        .normalize("NFD")
         .toLowerCase()
         .toUpperCase()
         .toLowerCase()
+        .normalize("NFC")
         .split("/")
         .map((seg) => seg.replace(/[. ]+$/, ""))
         .join("/");
@@ -136,11 +198,9 @@ function fold(s: string): string {
  */
 function resolve(path: string, scope: WriteScope): { allow: ReadonlySet<WriteAction>; rules: WriteRule[] } {
     if (scope === null) return { allow: ALL, rules: [] };
-    const normalized = normalizePath(path);
-    if (normalized === null) return { allow: NONE, rules: [] };
-    const exact = mostSpecific(scope, normalized, (s) => s);
-    const folded = mostSpecific(scope, normalized, fold);
-    // Folded matching is looser, so it finds a rule whenever exact matching does.
+    const governing = governingRules(path, scope);
+    if (governing === null) return { allow: NONE, rules: [] };
+    const { exact, folded } = governing;
     if (!folded) return { allow: NONE, rules: [] };
     if (!exact) return { allow: NONE, rules: [folded] };
     if (exact === folded) return { allow: exact.allow, rules: [exact] };
@@ -161,19 +221,31 @@ export function allowedActions(path: string, scope: WriteScope): ReadonlySet<Wri
  */
 export function writeScopeWarnings(scope: WriteScope): string[] {
     if (scope === null) return [];
+    if (scope.every((r) => r.allow.size === 0)) {
+        return ["WRITE_FOLDERS: only 'none' entries, so no folder is writable. To make everything else writable, add '/' (e.g. '/,Archive:none')."];
+    }
     return scope
-        .filter((r) => r.allow.size === ALL.size && (WRITE_ACTIONS as readonly string[]).includes(r.folder))
-        .map((r) => `WRITE_FOLDERS: '${r.folder}' is read as a fully writable folder named '${r.folder}/'. To combine permissions, join them with '+' (e.g. 'Raw:create+${r.folder}').`);
+        .filter((r) => r.allow.size === ALL.size && [...WRITE_ACTIONS, NO_ACCESS].includes(r.folder))
+        .map((r) => {
+            const hint = r.folder === NO_ACCESS ? `To make a folder read-only, write '<folder>:${NO_ACCESS}'.` : `To combine permissions, join them with '+' (e.g. 'Raw:create+${r.folder}').`;
+            return `WRITE_FOLDERS: '${r.folder}' is read as a fully writable folder named '${r.folder}/'. ${hint}`;
+        });
 }
 
 const folderLabel = (folder: string) => (folder === "" ? "/" : folder + "/");
 
-/** e.g. "MCP/, Inbox/, Raw/ (create only)". */
+/**
+ * e.g. "MCP/, Inbox/, Raw/ (create only)". A read-only folder is listed only
+ * as an exception inside a writable one.
+ */
 export function describeFolders(scope: readonly WriteRule[]): string {
-    return scope
+    const listed = scope.filter((r) => r.allow.size > 0 || scope.some((w) => w !== r && w.allow.size > 0 && folderWithin(r.folder, w.folder)));
+    if (listed.length === 0) return "none";
+    return listed
         .map((r) => {
             const label = folderLabel(r.folder);
             if (r.allow.size === ALL.size) return label;
+            if (r.allow.size === 0) return `${label} (read-only)`;
             return `${label} (${WRITE_ACTIONS.filter((a) => r.allow.has(a)).join("+")} only)`;
         })
         .join(", ");
@@ -182,7 +254,7 @@ export function describeFolders(scope: readonly WriteRule[]): string {
 /** Sentence appended to write tool descriptions; empty when writes are unrestricted. */
 export function describeWriteScope(scope: WriteScope): string {
     if (scope === null) return "";
-    const limited = scope.some((r) => r.allow.size < ALL.size);
+    const limited = scope.some((r) => r.allow.size > 0 && r.allow.size < ALL.size);
     const legend = limited
         ? " create = add new files, update = change existing files, delete = delete or move files away; the most specific folder applies."
         : "";
@@ -204,6 +276,7 @@ export function checkWrite(path: string, action: WriteAction, scope: WriteScope)
     if (!rule) {
         return `Write access denied: '${path}' is outside the writable folders (${describeFolders(scope ?? [])}).`;
     }
+    if (rule.allow.size === 0) return `Write access denied: ${folderLabel(rule.folder)} is read-only, so '${path}' can't be ${VERB[action]}.`;
     const allowed = WRITE_ACTIONS.filter((a) => rule.allow.has(a)).join("+");
     return `Write access denied: ${folderLabel(rule.folder)} allows only ${allowed}, so '${path}' can't be ${VERB[action]}.`;
 }

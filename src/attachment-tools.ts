@@ -12,7 +12,8 @@ import { z } from "zod";
 import { makeDeepLink } from "./deeplink.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
-import { allowedActions, checkWrite, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
+import { allowedActions, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
+import { refuseWrite } from "./vault-readscope.js";
 import { validateAttachmentPath, attachmentExtension } from "./attachment-path.js";
 import { UPLOAD_ROUTE_PREFIX, type UploadRegistry } from "./uploads.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
@@ -85,7 +86,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
     };
     /** Path validation, then each write action needed at `path`. */
     const checkWritable = (path: string, ...actions: WriteAction[]): string | null =>
-        checkPath(path) ?? actions.map((a) => checkWrite(path, a, writeFolders)).find((m) => m !== null) ?? null;
+        checkPath(path) ?? actions.map((a) => refuseWrite(vault, path, a, writeFolders)).find((m) => m !== null) ?? null;
     /**
      * Writing to a path that may not exist creates it; overwrite=true may also
      * replace a file there, so it needs update too.
