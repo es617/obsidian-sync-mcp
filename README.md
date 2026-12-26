@@ -297,7 +297,7 @@ To save a file and append its embed to an existing note in one call, pass `embed
 
 | Parameter | Description |
 |---|---|
-| `embed_in_note` | Vault-relative path of an existing note to append `![[path]]` to (with a blank line before it). Validated before anything is stored (valid note path, `WRITE_FOLDERS` `update` permission, `READ_FOLDERS` visibility, note exists, and attachment path has no `#`, `|`, `[` or `]` that break wikilink embeds) |
+| `embed_in_note` | Vault-relative path of an existing note to append `![[path]]` to (with a blank line before it). Validated before anything is stored (valid note path, `WRITE_FOLDERS` `update` permission, `READ_FOLDERS` visibility, note exists, and attachment path has no `#`, `^`, `|`, `[` or `]` that break wikilink embeds) |
 | `caption` | Optional italic line under the embed, so it shows in Obsidian and is found by `search_notes` |
 
 If the note already embeds the file (for example when using `overwrite=true`), it is left unchanged so no duplicate embed is added. For an upload, the embed is added after the `PUT` succeeds through the same edit path as `edit_note` (including CouchDB revision checks and retries); the `201` response then has `embedded_in`, or `embed_error` if the note changed or vanished in the meantime (the file is stored either way). Without `embed_in_note`, embed the file yourself with `edit_note`, e.g. `![[Attachments/shot.png]]`.

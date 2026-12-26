@@ -18,8 +18,8 @@ import { isValidNotePath } from "./note-path.js";
 import { makeDeepLink } from "./deeplink.js";
 import { EditRefused, editNoteChecked } from "./tools.js";
 
-/** Characters that break wikilink embed syntax (`![[path]]`). */
-const UNSAFE_EMBED_PATH = /[#|[\]\r\n]/;
+/** Characters that break wikilink embed syntax (`![[path]]`); Obsidian warns about the same ones. */
+const UNSAFE_EMBED_PATH = /[#^|[\]\r\n]/;
 
 export interface EmbedRequest {
     note: string;
@@ -53,7 +53,8 @@ export function parseEmbedArgs(args: EmbedArgs): { request: EmbedRequest | null;
 /** `![[path]]`, optionally followed by an italic caption line. */
 export function buildEmbed(path: string, { caption }: Pick<EmbedRequest, "caption"> = {}): string {
     const lines = [`![[${path}]]`];
-    const cap = caption?.replace(/\s*\r?\n\s*/g, " ").trim();
+    // A lone \r ends a line in Markdown too, so it would break out of the italic line.
+    const cap = caption?.replace(/\s*(?:\r\n?|\n)\s*/g, " ").trim();
     // Escape markdown emphasis, wikilinks, HTML tags, code spans, backslashes,
     // and Obsidian %% comments while keeping ordinary punctuation searchable.
     if (cap) {
@@ -89,7 +90,7 @@ export async function checkEmbedTarget(
     writeFolders: WriteScope,
 ): Promise<string | null> {
     if (UNSAFE_EMBED_PATH.test(attachmentPath)) {
-        return `Cannot embed '${attachmentPath}' as ![[...]]: attachment paths containing '#', '|', '[' or ']' (or newlines) break wikilink embeds. Rename the file or omit embed_in_note.`;
+        return `Cannot embed '${attachmentPath}' as ![[...]]: attachment paths containing '#', '^', '|', '[' or ']' (or newlines) break wikilink embeds. Rename the file or omit embed_in_note.`;
     }
     if (!isValidNotePath(request.note)) {
         return `Invalid note path for embed_in_note: '${request.note}' (must be a vault-relative .md path).`;

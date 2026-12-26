@@ -31,6 +31,7 @@ describe("buildEmbed", () => {
             buildEmbed("x.png", { caption: "Q3: +50% (2026-12-26)" }),
             "![[x.png]]\n*Q3: +50% (2026-12-26)*",
         );
+        assert.equal(buildEmbed("x.png", { caption: "a\r\r# heading\r- item" }), "![[x.png]]\n*a # heading - item*");
     });
 });
 

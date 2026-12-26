@@ -74,8 +74,14 @@ const CALLS: Record<string, any[]> = {
     ]),
     delete_note: NOTE_TARGETS.map((path) => ({ path })),
     move_note: NOTE_TARGETS.flatMap((path) => [{ from: path, to: "Public/taken.md" }, { from: "Public/a.md", to: path }, { from: path, to: "Private/other.md" }]),
-    create_attachment_upload: ATTACHMENT_TARGETS.flatMap((path) => [{ path }, { path, overwrite: true }]),
-    write_attachment: ATTACHMENT_TARGETS.flatMap((path) => [{ path, content_base64: "AAAA" }, { path, content_base64: "AAAA", overwrite: true }]),
+    create_attachment_upload: [
+        ...ATTACHMENT_TARGETS.flatMap((path) => [{ path }, { path, overwrite: true }]),
+        ...NOTE_TARGETS.map((note, i) => ({ path: `Public/up${i}.png`, embed_in_note: note, caption: "c" })),
+    ],
+    write_attachment: [
+        ...ATTACHMENT_TARGETS.flatMap((path) => [{ path, content_base64: "AAAA" }, { path, content_base64: "AAAA", overwrite: true }]),
+        ...NOTE_TARGETS.map((note, i) => ({ path: `Public/w${i}.png`, content_base64: "AAAA", embed_in_note: note })),
+    ],
     delete_attachment: ATTACHMENT_TARGETS.map((path) => ({ path })),
     move_attachment: ATTACHMENT_TARGETS.flatMap((path) => [{ from: path, to: "Public/taken.png" }, { from: "Public/pic.png", to: path }, { from: "Public/pic.png", to: path, overwrite: true }]),
 };
