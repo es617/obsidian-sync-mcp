@@ -1,18 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.16.0
 
 ### Features
-- **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist, are left out of listings, search, tags, backlinks and counts, and can't be written. Unset, the whole vault stays readable (#91).
-- **Save and embed attachments in one call.** `create_attachment_upload` and `write_attachment` accept `embed_in_note` (and optional `caption`) to append `![[path]]` to an existing note after saving.
+- **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist. Thanks @jeremymelpitz (#91).
+- **Save and embed attachments in one call.** `write_attachment` and `create_attachment_upload` accept `embed_in_note` (and optional `caption`) to append `![[path]]` to a note. Thanks @tradmangh.
 
 ### Changed
-- `WRITE_FOLDERS` accepts `none` for a read-only folder inside a writable one (`/,Archive:none`), warns about a folder named `none`, and refuses an entry with more than one `:`, which could never match.
-- `WRITE_FOLDERS` compares folder names as matched when it looks for the most specific entry. Only entries whose length changes when case or trailing dots and spaces are ignored are affected: the less specific one could win.
-- `WRITE_FOLDERS` recognizes more spellings of accented letters as the same folder (some Greek letters with two accents were missed).
+- `WRITE_FOLDERS` accepts `none` (e.g. `/,Archive:none`) and matches case and accent variants of folder names more reliably.
 
 ### Fixes
-- **Concurrent edits of one note in local mode no longer lose updates**, and notes and attachments are written atomically (a hidden temporary file renamed into place), so readers never see a half-written file. Outside macOS, a note rewritten by the server gets a new file creation time.
+- **Concurrent edits of one note in local mode no longer lose updates**, and notes are written atomically, so readers never see a half-written file.
+- Dependency updates, including axios for GHSA-6746-99mh-37fc.
 
 ## 0.15.3
 
