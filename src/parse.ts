@@ -24,7 +24,7 @@ export interface NoteMetadata {
 }
 
 // Frontmatter: a "---" first line up to the next line that is just "---".
-const FRONTMATTER = /^---[ \t]*\n(?:([\s\S]*?)\n)?---[ \t]*(?:\n|$)/;
+export const FRONTMATTER = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 
 // [[wikilinks]] and ![[embeds]], which markdown doesn't know. A #heading,
 // #^block or #page=2 suffix points into the target, so [[Note#Heading]] links

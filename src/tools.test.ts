@@ -7,7 +7,7 @@ import { join } from "path";
 import { LocalVault } from "./vault-local.js";
 import { SearchIndex } from "./search.js";
 import { parseWriteFolders } from "./write-scope.js";
-import { registerTools, READ_NOTE_MAX_RESULT_SIZE_CHARS, SEARCH_MAX_TERMS, SEARCH_MAX_TERM_LENGTH, cleanSearchTerms, EDIT_MAX_ATTEMPTS, EDIT_MIN_RETRY_MS, NO_REVISIONS_MESSAGE } from "./tools.js";
+import { applyEdit, registerTools, READ_NOTE_MAX_RESULT_SIZE_CHARS, SEARCH_MAX_TERMS, SEARCH_MAX_TERM_LENGTH, cleanSearchTerms, EDIT_MAX_ATTEMPTS, EDIT_MIN_RETRY_MS, NO_REVISIONS_MESSAGE } from "./tools.js";
 import { RevisionMismatchError, UpdateRetriesExhaustedError } from "./vault-backend.js";
 
 function captureTools(): { name: string; _meta?: Record<string, unknown> }[] {
@@ -589,5 +589,43 @@ describe("revisions (expected_revision)", () => {
         registerTools({ addTool: (t: any) => tools.push(t) } as any, revisedVault("v1") as any, new SearchIndex(), "vault", false, parseWriteFolders("Raw:create"));
         const tool = tools.find((t) => t.name === "write_note");
         assert.match(await tool.execute(tool.parameters.parse({ path: "Raw/a.md", content: "v2", expected_revision: "1-a" }), {}), /allows only create/);
+    });
+});
+
+describe("applyEdit prepend", () => {
+    it("inserts after standard frontmatter", () => {
+        assert.equal(applyEdit("---\ntags: [a]\n---\n# Title", "prepend", "Hello"), "---\ntags: [a]\n---\nHello\n# Title");
+    });
+
+    it("inserts after empty frontmatter", () => {
+        assert.equal(applyEdit("---\n---\nbody", "prepend", "Hello"), "---\n---\nHello\nbody");
+    });
+
+    it("inserts after frontmatter-only notes without a trailing newline", () => {
+        assert.equal(applyEdit("---\ntags: [a]\n---", "prepend", "Hello"), "---\ntags: [a]\n---\nHello\n");
+        assert.equal(applyEdit("---\n---", "prepend", "Hello"), "---\n---\nHello\n");
+    });
+
+    it("preserves CRLF line endings in frontmatter with and without a trailing newline", () => {
+        assert.equal(applyEdit("---\r\ntags: [a]\r\n---\r\nbody", "prepend", "Hello"), "---\r\ntags: [a]\r\n---\r\nHello\nbody");
+        assert.equal(applyEdit("---\r\ntags: [a]\r\n---", "prepend", "Hello"), "---\r\ntags: [a]\r\n---\r\nHello\n");
+    });
+
+    it("handles trailing spaces or tabs on frontmatter delimiters", () => {
+        assert.equal(applyEdit("---  \ntags: [a]\n--- \t\nbody", "prepend", "Hello"), "---  \ntags: [a]\n--- \t\nHello\nbody");
+    });
+
+    it("stops at the first closing delimiter when the body has a horizontal rule", () => {
+        assert.equal(
+            applyEdit("---\ntags: [a]\n---\nbody\n---\nmore", "prepend", "Hello"),
+            "---\ntags: [a]\n---\nHello\nbody\n---\nmore",
+        );
+    });
+
+    it("prepends at the top for unclosed, malformed, or absent frontmatter", () => {
+        assert.equal(applyEdit("---\n# Title", "prepend", "Hello"), "Hello\n---\n# Title");
+        assert.equal(applyEdit("---\nfoo: bar\n----\nbody", "prepend", "Hello"), "Hello\n---\nfoo: bar\n----\nbody");
+        assert.equal(applyEdit("plain note", "prepend", "Hello"), "Hello\nplain note");
+        assert.equal(applyEdit("", "prepend", "Hello"), "Hello\n");
     });
 });

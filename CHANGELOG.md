@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- **`edit_note` with `operation: "prepend"` no longer inserts above empty frontmatter (`---\n---`) or frontmatter-only notes without a trailing newline.**
+
 ## 0.16.0
 
 ### Features
