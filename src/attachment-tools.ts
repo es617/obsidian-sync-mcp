@@ -9,7 +9,7 @@
 
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
-import { makeDeepLink } from "./deeplink.js";
+import type { NoteLink } from "./deeplink.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
 import { allowedActions, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
@@ -26,7 +26,8 @@ export const ATTACHMENT_WRITE_TOOLS = ["create_attachment_upload", "write_attach
 export interface AttachmentToolOptions {
     vault: VaultBackend;
     searchIndex: SearchIndex;
-    vaultName: string;
+    /** Builds the link shown for a note or attachment. */
+    noteLink: NoteLink;
     readOnly: boolean;
     writeFolders: WriteScope;
     allowedExtensions: ReadonlySet<string>;
@@ -72,7 +73,7 @@ export function decodeBase64Strict(input: string): Uint8Array {
 }
 
 export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOptions) {
-    const { vault, searchIndex, vaultName, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, registry } = opts;
+    const { vault, searchIndex, noteLink, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, registry } = opts;
     const baseUrl = opts.baseUrl.replace(/\/+$/, "");
     const extList = [...allowedExtensions].sort().join(", ");
     const writeScopeNote = describeWriteScope(writeFolders);
@@ -120,7 +121,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             ];
             const backlinks = searchIndex.getAttachmentReferences(path);
             if (backlinks.length > 0) lines.push(`\nEmbedded or linked in: ${backlinks.join(", ")}`);
-            lines.push(`\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`);
+            lines.push(`\n[Open in Obsidian](${noteLink(path)})`);
             return lines.join("\n");
         },
     });
@@ -182,7 +183,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             const lines = shown.map((a) => {
                 const date = a.mtime ? new Date(a.mtime).toISOString().slice(0, 16) : "";
                 const used = a.refs.length === 0 ? "unreferenced" : a.refs.length === 1 ? `in ${a.refs[0]}` : `in ${a.refs.length} notes`;
-                return `- ${date} ${formatBytes(a.size)} [${a.path}](${makeDeepLink(vaultName, a.path)}) — ${used}`;
+                return `- ${date} ${formatBytes(a.size)} [${a.path}](${noteLink(a.path)}) — ${used}`;
             });
             return [header, ...lines].join("\n");
         },
@@ -281,9 +282,9 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             }
             if (!ok) return `Failed to write attachment: ${path}`;
             searchIndex.updateAttachment(path, data.byteLength, Date.now());
-            const saved = `Attachment saved: ${path} (${formatBytes(data.byteLength)})\nEmbed: ![[${path}]]\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            const saved = `Attachment saved: ${path} (${formatBytes(data.byteLength)})\nEmbed: ![[${path}]]\n[Open in Obsidian](${noteLink(path)})`;
             if (!embed) return saved;
-            const placed = await embedInNote(vault, searchIndex, writeFolders, vaultName, path, embed, opts.onEmbedError);
+            const placed = await embedInNote(vault, searchIndex, writeFolders, noteLink, path, embed, opts.onEmbedError);
             return `${saved}\n${placed.message}`;
         },
     });
@@ -343,7 +344,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             searchIndex.updateAttachment(to, source.size, Date.now());
             const backlinks = searchIndex.getAttachmentReferences(from);
             const note = backlinks.length > 0 ? `\nThese notes still embed the old path: ${backlinks.join(", ")}` : "";
-            return `Moved: ${from} → ${to}\nEmbed: ![[${to}]]${note}\n[Open in Obsidian](${makeDeepLink(vaultName, to)})`;
+            return `Moved: ${from} → ${to}\nEmbed: ![[${to}]]${note}\n[Open in Obsidian](${noteLink(to)})`;
         },
     });
 }

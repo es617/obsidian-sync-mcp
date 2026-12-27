@@ -308,7 +308,7 @@ Upload URLs are served by this server at `BASE_URL/attachments/upload/<token>`, 
 
 Allowed extensions: `avif`, `bmp`, `gif`, `jpeg`, `jpg`, `png`, `webp`, `flac`, `m4a`, `mp3`, `ogg`, `wav`, `3gp`, `mkv`, `mov`, `mp4`, `ogv`, `webm`, `pdf`. Text formats (`.md`, `.svg`, `.html`, `.js`, `.json`, `.canvas`, ...) and dot-folders such as `.obsidian/` are always refused. Attachments never appear in `list_notes` or `search_notes`. For `list_attachments` the server keeps their path, size and modification time in its metadata index, learned from the CouchDB change feed (from the metadata alone, so file contents are never downloaded) or, in filesystem mode, from a scan at startup and the file watcher. References are matched by file name, the way Obsidian resolves `![[shot.png]]`, from `[[wikilinks]]`, `![[embeds]]` and markdown links such as `![](Attachments/shot.png)`. Two files with the same name in different folders therefore count as referenced if either one is, which errs on the safe side when cleaning up.
 
-Every tool response includes an [Obsidian deep link](https://help.obsidian.md/Extending+Obsidian/Obsidian+URI) (`obsidian://open?vault=...&file=...`) that works on Mac and iOS.
+Every tool response includes a link that opens the note in Obsidian. Claude's apps (web, desktop and iOS) don't make `obsidian://` links clickable, so when `BASE_URL` is a public `https://` URL the links go through a small page on this server, `BASE_URL/open#vault=...&file=...`, which forwards the browser to the [Obsidian URI](https://help.obsidian.md/Extending+Obsidian/Obsidian+URI) `obsidian://open?vault=...&file=...` (with a button in case the jump is blocked). The note's name stays in the part after `#`, which the browser never sends to the server. Otherwise tools return the `obsidian://` link itself. `NOTE_LINKS` picks one or the other. Behind a reverse proxy that allowlists paths, allow `GET /open`.
 
 > "Add a bullet point to my daily note." "Find my notes about the MCP server and fix the typo in the second one."
 
@@ -353,6 +353,7 @@ Without `MCP_AUTH_TOKEN`, the server runs without authentication — suitable fo
 | `VAULT_NAME` | Both | `MyVault` | Vault name (used for deep links and index storage) |
 | `MCP_AUTH_TOKEN` | Optional | — | Password for authentication |
 | `BASE_URL` | Optional | `http://localhost:PORT` | Public URL (for OAuth callbacks when using a tunnel) |
+| `NOTE_LINKS` | Optional | `auto` | How tool results link to notes. `https`: through `BASE_URL/open`, which opens the note in Obsidian; this works in Claude's apps, and needs `BASE_URL` (plain `http://` is accepted too, e.g. on a private network). `obsidian`: `obsidian://open?...` links, which Claude's apps show as plain text. `auto` is `https` when `BASE_URL` is an `https://` URL that isn't localhost or a loopback address, `obsidian` otherwise. Any other value stops the server at startup |
 | `PORT` | Optional | `8787` | HTTP port |
 | `HOST` | Optional | `0.0.0.0` | Bind address (`127.0.0.1` to restrict to localhost) |
 | `MCP_ALLOWED_HOSTS` | Optional | — | Comma-separated extra `Host` values accepted in no-auth mode (e.g. `192.168.1.5,mybox.local`). No-auth mode rejects any other Host to block browser DNS-rebinding; localhost is always allowed. Ignored when `MCP_AUTH_TOKEN` is set. |
@@ -421,7 +422,7 @@ Set transport to **Streamable HTTP**, enter `http://localhost:8787/mcp`, and con
 - **Single machine on Fly.io.** Auth state is in-memory, so multiple machines break the OAuth flow. The setup script enforces this automatically.
 - **No conflict resolution.** If an agent and Obsidian edit the same note simultaneously, last write wins. In CouchDB mode, concurrent `edit_note` calls through this server (one instance or several) don't overwrite each other, and `write_note` replacing an existing note doesn't leave a hidden conflict revision; creating a note, `delete_note` and `move_note` are not revision-checked. See [Concurrent edits](#concurrent-edits-couchdb-mode).
 - **Attachments are write-and-describe only.** With `ATTACHMENTS_ENABLED=true` agents can store, move and delete media files, but the server does not return attachment contents to the model.
-- **Deep links depend on the client.** Obsidian `obsidian://` deep links are included in every tool response. They work on Claude Mobile and in browsers, but some clients (Claude Desktop) may not render them as clickable links.
+- **Note links need a public https `BASE_URL` to be clickable in Claude's apps.** Without one, tools return `obsidian://` links, which Claude's web, desktop and iOS apps show as plain text. See `NOTE_LINKS`.
 - **Node 22+ required.**
 - **Setup script requires bash.** The `deploy/setup.sh` script works on macOS and Linux. On Windows, use WSL or Git Bash.
 

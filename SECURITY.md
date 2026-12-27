@@ -49,6 +49,7 @@ The server implements a self-contained OAuth 2.1 authorization server with PKCE.
 
 - **TLS via Fly.io** — both the MCP server (port 8787) and CouchDB (port 5984) are served through Fly.io's TLS proxy. No plaintext traffic on the public internet.
 - **HTTPS warning** — when `MCP_AUTH_TOKEN` is set and `BASE_URL` doesn't start with `https://` (and isn't localhost), the server logs a warning at startup.
+- **The `/open` page is public** — note links can point at `BASE_URL/open#vault=...&file=...` (see `NOTE_LINKS`). The route has no auth, in every mode, because it serves only a fixed page and no vault data. The note's vault and path are in the URL fragment, which browsers never send to the server, so they don't show up in its logs or in a proxy's. The page's script reads only `vault` and `file` and builds nothing but an `obsidian://open?vault=...&file=...` link from them, so it can't redirect anywhere else or start other Obsidian actions; the values reach the page only as the link's `href`, never as HTML. It is served with a CSP that allows only its own inline script and style (by hash), `frame-ancestors 'none'`, `nosniff` and `Referrer-Policy: no-referrer`. Anyone who knows the server's URL can see that the page exists; it tells them nothing about the vault.
 - **CORS restricted** — CouchDB CORS is limited to Obsidian app origins (`app://obsidian.md`, `capacitor://localhost`) and `http://localhost`.
 
 ---

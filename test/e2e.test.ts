@@ -211,6 +211,85 @@ describe("E2E: BASE_URL with a trailing slash (#75)", () => {
     });
 });
 
+describe("E2E: note links and the /open page (#96)", () => {
+    /** Start the server with `env` added; resolves with its exit code and stderr. */
+    async function startupFailure(env: Record<string, string>): Promise<{ code: unknown; stderr: string }> {
+        const child = spawn(NODE_BIN, ["dist/main.js"], {
+            env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: vaultDir, ...env },
+            stdio: "pipe",
+        });
+        let stderr = "";
+        child.stderr?.on("data", (d) => { stderr += d.toString(); });
+        const code = await new Promise((r) => child.on("exit", r));
+        return { code, stderr };
+    }
+
+    it("serves /open without auth, with its security headers", async () => {
+        const resp = await fetch(`http://localhost:${PORT}/open?file=EVIL_MARKER`);
+        assert.equal(resp.status, 200);
+        assert.equal(resp.headers.get("content-type"), "text/html; charset=UTF-8");
+        assert.match(resp.headers.get("content-security-policy") ?? "", /^default-src 'none'; script-src 'sha256-[^']+'; style-src 'sha256-[^']+'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'$/);
+        assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(resp.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(resp.headers.get("cache-control"), "public, max-age=3600");
+        const body = await resp.text();
+        assert.ok(body.includes("Open in Obsidian"));
+        assert.ok(!body.includes("EVIL_MARKER"));
+    });
+
+    it("links with obsidian:// when BASE_URL isn't a public https URL", async () => {
+        assert.match(await callTool("read_note", { path: "Welcome.md" }), /^\[Open in Obsidian\]\(obsidian:\/\/open\?vault=TestVault&file=Welcome\)/);
+        assert.ok(lastInitResult.result.instructions.includes("[obsidian://open?vault=...&file=...]"));
+        assert.ok(serverLogs.includes("Note links: obsidian:// (NOTE_LINKS=auto; BASE_URL is not a public https URL)."));
+    });
+
+    it("links through BASE_URL/open when BASE_URL is public https, keeping its path", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "Test Vault", BASE_URL: "https://example.com/notes/" });
+        try {
+            const page = "https://example.com/notes/open";
+            assert.match(await callTool("read_note", { path: "daily/2026-03-24.md" }), /^\[Open in Obsidian\]\(https:\/\/example\.com\/notes\/open#vault=Test%20Vault&file=daily%2F2026-03-24\)/);
+            assert.match(await callTool("search_notes", { terms: ["Daily"] }), /\(https:\/\/example\.com\/notes\/open#vault=Test%20Vault&file=daily%2F2026-03-24\)/);
+            const instructions: string = lastInitResult.result.instructions;
+            assert.ok(instructions.includes(`[${page}#vault=...&file=...](${page}#vault=...&file=...)`));
+            assert.ok(!instructions.includes("obsidian://"));
+            assert.ok(serverLogs.includes(`Note links: https, through ${page} (NOTE_LINKS=auto).`));
+            assert.equal((await fetch(`http://localhost:${PORT}/open`)).status, 200);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+
+    it("NOTE_LINKS=obsidian keeps obsidian:// links with a public https BASE_URL", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", BASE_URL: "https://example.com", NOTE_LINKS: "obsidian" });
+        try {
+            assert.match(await callTool("read_note", { path: "Welcome.md" }), /^\[Open in Obsidian\]\(obsidian:\/\/open\?vault=TestVault&file=Welcome\)/);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+
+    it("an invalid NOTE_LINKS, or NOTE_LINKS=https without an http(s) BASE_URL, stops the server", async () => {
+        await stopServer();
+        try {
+            for (const [env, message] of [
+                [{ NOTE_LINKS: "always" }, 'NOTE_LINKS must be "auto", "https" or "obsidian" (got "always").'],
+                [{ NOTE_LINKS: "https" }, "NOTE_LINKS=https needs BASE_URL, the URL clients reach this server at."],
+                [{ NOTE_LINKS: "https", BASE_URL: "example.com" }, 'NOTE_LINKS=https needs BASE_URL to be an http(s) URL (got "example.com").'],
+            ] as const) {
+                const { code, stderr } = await startupFailure(env);
+                assert.equal(code, 1, JSON.stringify(env));
+                assert.ok(stderr.includes(message), stderr);
+            }
+        } finally {
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
 describe("E2E: lockout on the static Bearer route (GHSA-pvcr-c8hh-6qh3)", () => {
     const origin = `http://localhost:${PORT}`;
     // One guess per request: 401 for a wrong token, 404 (unknown session) for the right one.
@@ -1165,6 +1244,18 @@ describe("E2E: no-auth Host allowlist (DNS-rebinding)", () => {
 
     it("allows a local browser Origin (e.g. MCP Inspector on localhost)", async () => {
         assert.equal(await initializeWithHost(`127.0.0.1:${PORT}`, `http://localhost:${PORT}`), 200);
+    });
+
+    it("serves /open whatever the Host (it holds no data)", async () => {
+        const status = await new Promise<number>((resolve, reject) => {
+            const req = httpRequest({ host: "127.0.0.1", port: PORT, path: "/open", headers: { Host: "notes.example.com" } }, (res) => {
+                res.resume();
+                res.on("end", () => resolve(res.statusCode ?? 0));
+            });
+            req.on("error", reject);
+            req.end();
+        });
+        assert.equal(status, 200);
     });
 
     it("honors MCP_ALLOWED_HOSTS", async () => {
