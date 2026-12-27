@@ -21,6 +21,8 @@ import { embedInNote } from "./embed.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
+import { noteLinker, parseNoteLinks, resolveOpenPage } from "./deeplink.js";
+import { mountOpenPage } from "./open-page.js";
 import { keepSseStreamsAlive, parseSseKeepAlive } from "./sse-keepalive.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
@@ -57,6 +59,19 @@ const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\
 /** Path of the MCP endpoint; the protected resource clients connect to is BASE_URL + MCP_ENDPOINT. */
 const MCP_ENDPOINT = "/mcp";
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
+// Note links go through BASE_URL/open when it is a public https URL (see deeplink.ts).
+let NOTE_LINKS_OPEN_PAGE: string | undefined;
+try {
+    const setting = parseNoteLinks(process.env.NOTE_LINKS);
+    NOTE_LINKS_OPEN_PAGE = resolveOpenPage(setting, process.env.BASE_URL ? BASE_URL : undefined);
+    console.log(NOTE_LINKS_OPEN_PAGE
+        ? `Note links: https, through ${NOTE_LINKS_OPEN_PAGE} (NOTE_LINKS=${setting}).`
+        : `Note links: obsidian:// (NOTE_LINKS=${setting}${setting === "auto" ? "; BASE_URL is not a public https URL" : ""}).`);
+} catch (err) {
+    console.error((err as Error).message);
+    process.exit(1);
+}
+const noteLink = noteLinker(VAULT_NAME, NOTE_LINKS_OPEN_PAGE);
 const READ_ONLY = process.env.READ_ONLY === "true";
 // Plugins (see plugins.ts): off unless PLUGINS names some, or is `all`.
 let PLUGINS: PluginPolicy;
@@ -473,7 +488,10 @@ function startCouchDbWatcher() {
 const ATTACHMENT_INSTRUCTIONS = ATTACHMENTS_ENABLED
     ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Pass embed_in_note to append the file to a note in the same call, or embed it yourself with ![[path]]."
     : "";
-const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
+const LINK_INSTRUCTIONS = NOTE_LINKS_OPEN_PAGE
+    ? ` Every tool response includes a link that opens the note in Obsidian. Always show this link to the user using the format [${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...](${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...) so it is both clickable and visible as a URL.`
+    : " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
+const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + LINK_INSTRUCTIONS;
 const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
     name: "obsidian-sync-mcp",
     version: process.env.npm_package_version ?? "0.0.0",
@@ -569,8 +587,11 @@ if (AUTH_TOKEN) {
     await auth.loadTokens();
 }
 
+// Static and public (it serves no data), so mounted whether or not auth is on.
+mountOpenPage(server.getApp());
+
 // --- Tools ---
-registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined);
+registerTools(server, vault, searchIndex, noteLink, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined);
 
 if (ATTACHMENTS_ENABLED) {
     const uploadRegistry = new UploadRegistry({ ttlMs: ATTACHMENT_UPLOAD_TTL_SECONDS * 1000 });
@@ -580,7 +601,7 @@ if (ATTACHMENTS_ENABLED) {
     registerAttachmentTools(server, {
         vault,
         searchIndex,
-        vaultName: VAULT_NAME,
+        noteLink,
         readOnly: READ_ONLY,
         writeFolders: WRITE_FOLDERS,
         allowedExtensions: ATTACHMENT_EXTENSIONS,
@@ -599,7 +620,7 @@ if (ATTACHMENTS_ENABLED) {
                 searchIndex.updateAttachment(path, size, Date.now());
                 if (debugLogging) console.log(`[debug] attachment upload: ${path} (${size} bytes)`);
             },
-            onEmbed: (path, embed) => embedInNote(vault, searchIndex, WRITE_FOLDERS, VAULT_NAME, path, embed, logAttachmentError),
+            onEmbed: (path, embed) => embedInNote(vault, searchIndex, WRITE_FOLDERS, noteLink, path, embed, logAttachmentError),
             onError: logAttachmentError,
         });
     }

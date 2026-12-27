@@ -11,6 +11,7 @@ import { parseWriteFolders, type WriteScope } from "./write-scope.js";
 import { parseReadFolders } from "./read-scope.js";
 import { readScopedVault } from "./vault-readscope.js";
 import { hiddenWriteMessage, type VaultBackend } from "./vault-backend.js";
+import { noteLinker } from "./deeplink.js";
 
 describe("buildEmbed", () => {
     it("builds plain and captioned embeds with escaped markdown-active characters", () => {
@@ -80,7 +81,7 @@ function toolSetup(opts: {
     searchIndex.state = "ready";
     const registry = new UploadRegistry();
     registerAttachmentTools({ addTool: (t: any) => tools.push(t) } as any, {
-        vault, searchIndex, vaultName: "V", readOnly: false, writeFolders: opts.writeFolders ?? null,
+        vault, searchIndex, noteLink: noteLinker("V"), readOnly: false, writeFolders: opts.writeFolders ?? null,
         allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS),
         maxBytes: 1000, base64MaxBytes: 100, registry, baseUrl: "https://mcp.example.com",
         onEmbedError: opts.onEmbedError,
@@ -202,7 +203,7 @@ describe("write_attachment with embed_in_note", () => {
             notes.set(path, content);
             return { content, revision: "2-abc", attempts: 1 };
         };
-        const res = await embedInNote(vault, searchIndex, null, "V", "pic.png", { note: "n.md" });
+        const res = await embedInNote(vault, searchIndex, null, noteLinker("V"), "pic.png", { note: "n.md" });
         assert.equal(res.ok, true);
         assert.equal(updateCalled, 1);
         assert.equal(writeCalled, 0);
@@ -218,7 +219,7 @@ describe("create_attachment_upload with embed_in_note", () => {
         assert.match(msg, /embedded in Daily\/d\.md/);
         const token = msg.match(/upload\/([A-Za-z0-9_-]{43})/)![1];
         const app = new Hono();
-        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, "V", p, e) });
+        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, noteLinker("V"), p, e) });
         const res = await app.request(`${UPLOAD_ROUTE_PREFIX}${token}`, { method: "PUT", body: new Uint8Array([1, 2]), duplex: "half" } as RequestInit);
         assert.equal(res.status, 201);
         const body = await res.json();
@@ -234,7 +235,7 @@ describe("create_attachment_upload with embed_in_note", () => {
         });
         const token = msg.match(/upload\/([A-Za-z0-9_-]{43})/)![1];
         const app = new Hono();
-        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, "V", p, e) });
+        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, noteLinker("V"), p, e) });
         const res = await app.request(`${UPLOAD_ROUTE_PREFIX}${token}`, { method: "PUT", body: new Uint8Array([9, 9]), duplex: "half" } as RequestInit);
         assert.equal(res.status, 201);
         assert.equal((await res.json()).embedded_in, "Daily/d.md");
@@ -248,7 +249,7 @@ describe("create_attachment_upload with embed_in_note", () => {
         notes.delete("n.md");
         const token = msg.match(/upload\/([A-Za-z0-9_-]{43})/)![1];
         const app = new Hono();
-        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, "V", p, e) });
+        mountAttachmentUpload(app, { registry, vault, onEmbed: (p, e) => embedInNote(vault, searchIndex, null, noteLinker("V"), p, e) });
         const res = await app.request(`${UPLOAD_ROUTE_PREFIX}${token}`, { method: "PUT", body: new Uint8Array([1]), duplex: "half" } as RequestInit);
         assert.equal(res.status, 201);
         assert.match((await res.json()).embed_error, /Note not found/);

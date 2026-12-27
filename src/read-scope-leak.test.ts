@@ -26,6 +26,7 @@ import { UploadRegistry } from "./uploads.js";
 import { BUILT_IN_TOOL_NAMES, guardedVault } from "./plugins.js";
 import { isReadable, parseReadFolders, visibleWriteRules } from "./read-scope.js";
 import { parseWriteFolders } from "./write-scope.js";
+import { noteLinker } from "./deeplink.js";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 const VISIBLE: Record<string, string | Buffer> = {
@@ -147,9 +148,9 @@ describe("READ_FOLDERS: no tool tells a client about a hidden file", () => {
         index.state = "ready";
         const tools: any[] = [];
         const server = { addTool: (t: any) => tools.push(t) } as any;
-        registerTools(server, vault, index, "V", false, writeFolders);
+        registerTools(server, vault, index, noteLinker("V"), false, writeFolders);
         registerAttachmentTools(server, {
-            vault, searchIndex: index, vaultName: "V", readOnly: false, writeFolders,
+            vault, searchIndex: index, noteLink: noteLinker("V"), readOnly: false, writeFolders,
             allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS), maxBytes: 1000, base64MaxBytes: 1000,
             registry: new UploadRegistry(), baseUrl: "http://test",
         });

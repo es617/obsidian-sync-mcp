@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixes
+- **Note links are clickable in Claude's apps again** when `BASE_URL` is a public https URL, through a small `/open` page (`NOTE_LINKS`, #96).
 - **`edit_note` with `operation: "prepend"` no longer inserts above empty frontmatter (`---\n---`) or frontmatter-only notes without a trailing newline.**
 
 ## 0.16.0

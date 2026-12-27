@@ -13,6 +13,7 @@ import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
 import { UploadRegistry } from "./uploads.js";
 import { UpdateRetriesExhaustedError } from "./vault-backend.js";
 import { BUILT_IN_TOOL_NAMES, guardedVault, loadPlugins, parsePluginPolicy, pluginDirectory, PluginWriteError, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { noteLinker } from "./deeplink.js";
 
 // The example plugin: one tool per vault call, so every guard can be reached from a tool.
 const EXAMPLE = `
@@ -80,7 +81,7 @@ describe("plugins", () => {
         const toolNames = trackToolNames(server);
         const searchIndex = new SearchIndex();
         const writeFolders = parseWriteFolders(scope);
-        registerTools(server as any, vault, searchIndex, "vault", readOnly, writeFolders);
+        registerTools(server as any, vault, searchIndex, noteLinker("vault"), readOnly, writeFolders);
         const load = (p: PluginPolicy = policy) => loadPlugins(pluginDir, p, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly, writeFolders });
         const call = (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
@@ -396,7 +397,7 @@ describe("plugin tools: names, registration and the context", () => {
         const server = { addTool: (t: any) => { tools.push(t); } };
         const toolNames = trackToolNames(server);
         const searchIndex = new SearchIndex();
-        registerTools(server as any, vault, searchIndex, "vault", readOnly, null);
+        registerTools(server as any, vault, searchIndex, noteLinker("vault"), readOnly, null);
         const loaded = loadPlugins(pluginDir, { kind: "all" }, { server, toolNames, vault, searchIndex, vaultName: "vault", readOnly, writeFolders: null, setupTimeoutMs });
         const call = (name: string, args: any) => {
             const tool = tools.find((t) => t.name === name);
@@ -424,9 +425,9 @@ describe("plugin tools: names, registration and the context", () => {
         const server = { addTool: (t: any) => { names.push(t.name); } };
         const searchIndex = new SearchIndex();
         const vault = new LocalVault(dir);
-        registerTools(server as any, vault, searchIndex, "vault", false, null);
+        registerTools(server as any, vault, searchIndex, noteLinker("vault"), false, null);
         registerAttachmentTools(server as any, {
-            vault, searchIndex, vaultName: "vault", readOnly: false, writeFolders: null,
+            vault, searchIndex, noteLink: noteLinker("vault"), readOnly: false, writeFolders: null,
             allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS), maxBytes: 1000, base64MaxBytes: 10,
             registry: new UploadRegistry(), baseUrl: "http://localhost:8787",
         });
@@ -651,7 +652,7 @@ describe("plugin answers match the built-in tools", () => {
         const toolNames = trackToolNames(server);
         const searchIndex = new SearchIndex();
         const writeFolders = parseWriteFolders(scope);
-        registerTools(server as any, backend, searchIndex, "vault", false, writeFolders);
+        registerTools(server as any, backend, searchIndex, noteLinker("vault"), false, writeFolders);
         await loadPlugins(pluginDir, { kind: "names", names: ["tasks"] }, { server, toolNames, vault: backend, searchIndex, vaultName: "vault", readOnly: false, writeFolders });
         return (name: string, args: any) => {
             const tool = tools.find((t) => t.name === name);

@@ -15,7 +15,7 @@ import type { SearchIndex } from "./search.js";
 import type { WriteScope } from "./write-scope.js";
 import { refuseWrite } from "./vault-readscope.js";
 import { isValidNotePath } from "./note-path.js";
-import { makeDeepLink } from "./deeplink.js";
+import type { NoteLink } from "./deeplink.js";
 import { EditRefused, editNoteChecked } from "./tools.js";
 
 /** Characters that break wikilink embed syntax (`![[path]]`); Obsidian warns about the same ones. */
@@ -112,7 +112,7 @@ export async function embedInNote(
     vault: VaultBackend,
     searchIndex: SearchIndex,
     writeFolders: WriteScope,
-    vaultName: string,
+    noteLink: NoteLink,
     attachmentPath: string,
     request: EmbedRequest,
     onError?: (note: string, err: unknown) => void,
@@ -142,7 +142,7 @@ export async function embedInNote(
     if (alreadyEmbedded) {
         return {
             ok: true,
-            message: `Already embedded in ${request.note} (left as is).\n[Open note in Obsidian](${makeDeepLink(vaultName, request.note)})`,
+            message: `Already embedded in ${request.note} (left as is).\n[Open note in Obsidian](${noteLink(request.note)})`,
         };
     }
     if ("refused" in result) {
@@ -150,6 +150,6 @@ export async function embedInNote(
     }
     return {
         ok: true,
-        message: `Embedded in ${request.note}.\n[Open note in Obsidian](${makeDeepLink(vaultName, request.note)})`,
+        message: `Embedded in ${request.note}.\n[Open note in Obsidian](${noteLink(request.note)})`,
     };
 }

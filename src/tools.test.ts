@@ -9,11 +9,12 @@ import { SearchIndex } from "./search.js";
 import { parseWriteFolders } from "./write-scope.js";
 import { applyEdit, registerTools, READ_NOTE_MAX_RESULT_SIZE_CHARS, SEARCH_MAX_TERMS, SEARCH_MAX_TERM_LENGTH, cleanSearchTerms, EDIT_MAX_ATTEMPTS, EDIT_MIN_RETRY_MS, NO_REVISIONS_MESSAGE } from "./tools.js";
 import { RevisionMismatchError, UpdateRetriesExhaustedError } from "./vault-backend.js";
+import { noteLinker } from "./deeplink.js";
 
 function captureTools(): { name: string; _meta?: Record<string, unknown> }[] {
     const tools: { name: string; _meta?: Record<string, unknown> }[] = [];
     const server = { addTool: (tool: { name: string; _meta?: Record<string, unknown> }) => tools.push(tool) };
-    registerTools(server as any, {} as any, {} as any, "vault");
+    registerTools(server as any, {} as any, {} as any, noteLinker("vault"));
     return tools;
 }
 
@@ -84,7 +85,7 @@ describe("WRITE_FOLDERS permissions on note tools", () => {
         const vault = new LocalVault(root);
         const searchIndex = new SearchIndex();
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, "vault", false, parseWriteFolders(writeFolders));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, noteLinker("vault"), false, parseWriteFolders(writeFolders));
         const call = (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             return tool.execute(tool.parameters.parse(args), {});
@@ -228,7 +229,7 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
         const vault = new LocalVault(root);
         const searchIndex = new SearchIndex();
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, "vault", readOnly, writeFolders === null ? null : parseWriteFolders(writeFolders));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, noteLinker("vault"), readOnly, writeFolders === null ? null : parseWriteFolders(writeFolders));
         const call = (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             assert.ok(tool, `${name} registered`);
@@ -464,7 +465,7 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
 describe("revisions (expected_revision)", () => {
     function setup(vault: any) {
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, new SearchIndex(), "vault");
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, new SearchIndex(), noteLinker("vault"));
         return (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             return tool.execute(tool.parameters.parse(args), {});
@@ -561,7 +562,7 @@ describe("revisions (expected_revision)", () => {
     it("an empty, over-long or multi-line expected_revision fails the schema and is never echoed", async () => {
         const tools: any[] = [];
         const vault = revisedVault("v1");
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault as any, new SearchIndex(), "vault");
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault as any, new SearchIndex(), noteLinker("vault"));
         const bad = ["", "1-" + "a".repeat(200_000), "1-a\nRevision: 9-b", "1-x", "0-a", "a-1"];
         for (const name of ["write_note", "edit_note"]) {
             const tool = tools.find((t) => t.name === name);
@@ -586,7 +587,7 @@ describe("revisions (expected_revision)", () => {
 
     it("write_note with expected_revision needs update permission", async () => {
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, revisedVault("v1") as any, new SearchIndex(), "vault", false, parseWriteFolders("Raw:create"));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, revisedVault("v1") as any, new SearchIndex(), noteLinker("vault"), false, parseWriteFolders("Raw:create"));
         const tool = tools.find((t) => t.name === "write_note");
         assert.match(await tool.execute(tool.parameters.parse({ path: "Raw/a.md", content: "v2", expected_revision: "1-a" }), {}), /allows only create/);
     });

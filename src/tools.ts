@@ -1,6 +1,6 @@
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
-import { makeDeepLink } from "./deeplink.js";
+import type { NoteLink } from "./deeplink.js";
 import { FRONTMATTER } from "./parse.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
@@ -262,7 +262,7 @@ export function registerTools(
     server: FastMCP,
     vault: VaultBackend,
     searchIndex: SearchIndex,
-    vaultName: string,
+    noteLink: NoteLink,
     readOnly = false,
     writeFolders: WriteScope = null,
     syncBeforeSearch?: SyncBeforeSearch,
@@ -298,7 +298,7 @@ export function registerTools(
             if (content === null) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
+            const deepLink = noteLink(path);
             const revisionLine = revised ? `\nRevision: ${revised.revision}` : "";
             return `[Open in Obsidian](${deepLink})${revisionLine}\n\n---\n\n${content}`;
         },
@@ -322,7 +322,7 @@ export function registerTools(
                 try {
                     const { revision } = await vault.updateNote(path, () => content, { expectedRevision: expected_revision });
                     searchIndex.update(path, content, Date.now());
-                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${noteLink(path)})`;
                 } catch (err) {
                     if (err instanceof RevisionMismatchError) return describeMismatch(err);
                     if (err instanceof NoteNotFoundError) return `Note not found: ${path}`;
@@ -331,7 +331,7 @@ export function registerTools(
             }
             const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
             if (refused !== null) return refused;
-            return `Note saved: ${path}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return `Note saved: ${path}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -417,7 +417,7 @@ export function registerTools(
                 index,
             });
             const lines = capped.map((n) => {
-                const deepLink = makeDeepLink(vaultName, n.path);
+                const deepLink = noteLink(n.path);
                 const date = n.mtime ? new Date(n.mtime).toISOString().slice(0, 16) : "";
                 return `- ${date} [${n.path}](${deepLink})`;
             });
@@ -486,7 +486,7 @@ export function registerTools(
             };
             const { hits, total } = searchIndex.search({ terms: cleanTerms, folder, tag, modifiedAfter, limit: cap });
             const query = describeQuery(cleanTerms);
-            return `${describeSync(status)}\n${describeHits(hits, total, query, (p) => makeDeepLink(vaultName, p))}`;
+            return `${describeSync(status)}\n${describeHits(hits, total, query, noteLink)}`;
         },
     });
 
@@ -562,7 +562,7 @@ export function registerTools(
             const result = await editNoteChecked(vault, searchIndex, writeFolders, path, (existing) => applyEdit(existing, op, newContent, old_text), expected_revision);
             if ("refused" in result) return result.refused;
             const revisionLine = result.revision ? `\nRevision: ${result.revision}` : "";
-            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -588,7 +588,7 @@ export function registerTools(
         execute: async ({ from, to }) => {
             const refused = await moveNoteChecked(vault, searchIndex, writeFolders, from, to);
             if (refused !== null) return refused;
-            return `Moved: ${from} → ${to}\n[Open in Obsidian](${makeDeepLink(vaultName, to)})`;
+            return `Moved: ${from} → ${to}\n[Open in Obsidian](${noteLink(to)})`;
         },
     });
 
@@ -604,7 +604,7 @@ export function registerTools(
             if (!meta) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
+            const deepLink = noteLink(path);
             const lines = [
                 `**${path}**`,
                 `Size: ${meta.size} bytes`,
