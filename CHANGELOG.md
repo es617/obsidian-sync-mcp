@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.16.1
 
 ### Fixes
-- **Note links are clickable in Claude's apps again** when `BASE_URL` is a public https URL, through a small `/open` page (`NOTE_LINKS`, #96).
-- **`edit_note` with `operation: "prepend"` no longer inserts above empty frontmatter (`---\n---`) or frontmatter-only notes without a trailing newline.**
+- **Note links are clickable in Claude's apps again** when `BASE_URL` is a public https URL, through a small `/open` page (`NOTE_LINKS`, #96). Thanks @jgornick.
+- `edit_note` prepend no longer lands above empty frontmatter or a frontmatter-only note without a trailing newline. Thanks @tradmangh.
+- Docker base image update.
 
 ## 0.16.0
 
