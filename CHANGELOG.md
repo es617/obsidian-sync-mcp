@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- `GET`/`DELETE` on the MCP endpoint and the legacy `POST /messages` now check the token like `POST /mcp`; a known session id was enough before (#97). Thanks @Squixx.
+
+### Changed
+- **Changing `MCP_AUTH_TOKEN` signs everyone out** at the next start (#98), and open sign-in pages can no longer block a new sign-in (#99). Thanks @Squixx.
+- Agents are told how to link to a heading inside a note. Thanks @rsvisu.
+
 ## 0.16.1
 
 ### Fixes

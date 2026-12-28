@@ -489,9 +489,11 @@ function startCouchDbWatcher() {
 const ATTACHMENT_INSTRUCTIONS = ATTACHMENTS_ENABLED
     ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Pass embed_in_note to append the file to a note in the same call, or embed it yourself with ![[path]]."
     : "";
+// Obsidian opens a note at a heading when `file` ends in #<heading>, encoded like the rest of it.
+const HEADING_LINKS = " To link to a section of a note, append %23 and the URL-encoded heading to the file value.";
 const LINK_INSTRUCTIONS = NOTE_LINKS_OPEN_PAGE
-    ? ` Every tool response includes a link that opens the note in Obsidian. Always show this link to the user using the format [${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...](${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...) so it is both clickable and visible as a URL.`
-    : " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
+    ? ` Every tool response includes a link that opens the note in Obsidian. Always show this link to the user using the format [${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...](${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...) so it is both clickable and visible as a URL.${HEADING_LINKS}`
+    : " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL." + HEADING_LINKS;
 const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + LINK_INSTRUCTIONS;
 const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
     name: "obsidian-sync-mcp",
