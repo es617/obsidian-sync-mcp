@@ -1,18 +1,20 @@
 import { test, describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir } from "fs/promises";
+import { unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { LocalVault } from "./vault-local.js";
 import { SearchIndex } from "./search.js";
 import { parseWriteFolders } from "./write-scope.js";
-import { registerTools, READ_NOTE_MAX_RESULT_SIZE_CHARS, SEARCH_MAX_TERMS, SEARCH_MAX_TERM_LENGTH, cleanSearchTerms, EDIT_MAX_ATTEMPTS, EDIT_MIN_RETRY_MS, NO_REVISIONS_MESSAGE } from "./tools.js";
+import { applyEdit, registerTools, READ_NOTE_MAX_RESULT_SIZE_CHARS, SEARCH_MAX_TERMS, SEARCH_MAX_TERM_LENGTH, cleanSearchTerms, EDIT_MAX_ATTEMPTS, EDIT_MIN_RETRY_MS, NO_REVISIONS_MESSAGE } from "./tools.js";
 import { RevisionMismatchError, UpdateRetriesExhaustedError } from "./vault-backend.js";
+import { noteLinker } from "./deeplink.js";
 
 function captureTools(): { name: string; _meta?: Record<string, unknown> }[] {
     const tools: { name: string; _meta?: Record<string, unknown> }[] = [];
     const server = { addTool: (tool: { name: string; _meta?: Record<string, unknown> }) => tools.push(tool) };
-    registerTools(server as any, {} as any, {} as any, "vault");
+    registerTools(server as any, {} as any, {} as any, noteLinker("vault"));
     return tools;
 }
 
@@ -83,7 +85,7 @@ describe("WRITE_FOLDERS permissions on note tools", () => {
         const vault = new LocalVault(root);
         const searchIndex = new SearchIndex();
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, "vault", false, parseWriteFolders(writeFolders));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, noteLinker("vault"), false, parseWriteFolders(writeFolders));
         const call = (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             return tool.execute(tool.parameters.parse(args), {});
@@ -227,13 +229,13 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
         const vault = new LocalVault(root);
         const searchIndex = new SearchIndex();
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, "vault", readOnly, writeFolders === null ? null : parseWriteFolders(writeFolders));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, searchIndex, noteLinker("vault"), readOnly, writeFolders === null ? null : parseWriteFolders(writeFolders));
         const call = (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             assert.ok(tool, `${name} registered`);
             return tool.execute(tool.parameters.parse(args), {});
         };
-        return { vault, call, tools, searchIndex };
+        return { vault, call, tools, searchIndex, root };
     }
 
     it("unset: every write works as before, and descriptions carry no scope note", async () => {
@@ -405,16 +407,15 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
     });
 
     it("edit_note: a note deleted between read and write is not recreated", async () => {
-        const { vault, call } = await setup("MCP");
+        const { vault, call, root } = await setup("MCP");
         await vault.writeNote("MCP/a.md", "a");
-        const readNote = vault.readNote.bind(vault);
-        vault.readNote = async (p: string) => {
-            const content = await readNote(p);
-            await vault.deleteNote(p);
-            return content;
-        };
+        // Another program deletes it while the edit is applied.
+        const editNote = vault.editNote.bind(vault);
+        vault.editNote = (p, apply) => editNote(p, (c) => {
+            unlinkSync(join(root, p));
+            return apply(c);
+        });
         assert.equal(await call("edit_note", { path: "MCP/a.md", content: "more" }), "Note not found: MCP/a.md");
-        vault.readNote = readNote;
         assert.equal(await vault.readNote("MCP/a.md"), null);
     });
 
@@ -464,7 +465,7 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
 describe("revisions (expected_revision)", () => {
     function setup(vault: any) {
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, new SearchIndex(), "vault");
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, new SearchIndex(), noteLinker("vault"));
         return (name: string, args: any): Promise<string> => {
             const tool = tools.find((t) => t.name === name);
             return tool.execute(tool.parameters.parse(args), {});
@@ -561,7 +562,7 @@ describe("revisions (expected_revision)", () => {
     it("an empty, over-long or multi-line expected_revision fails the schema and is never echoed", async () => {
         const tools: any[] = [];
         const vault = revisedVault("v1");
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault as any, new SearchIndex(), "vault");
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault as any, new SearchIndex(), noteLinker("vault"));
         const bad = ["", "1-" + "a".repeat(200_000), "1-a\nRevision: 9-b", "1-x", "0-a", "a-1"];
         for (const name of ["write_note", "edit_note"]) {
             const tool = tools.find((t) => t.name === name);
@@ -586,8 +587,46 @@ describe("revisions (expected_revision)", () => {
 
     it("write_note with expected_revision needs update permission", async () => {
         const tools: any[] = [];
-        registerTools({ addTool: (t: any) => tools.push(t) } as any, revisedVault("v1") as any, new SearchIndex(), "vault", false, parseWriteFolders("Raw:create"));
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, revisedVault("v1") as any, new SearchIndex(), noteLinker("vault"), false, parseWriteFolders("Raw:create"));
         const tool = tools.find((t) => t.name === "write_note");
         assert.match(await tool.execute(tool.parameters.parse({ path: "Raw/a.md", content: "v2", expected_revision: "1-a" }), {}), /allows only create/);
+    });
+});
+
+describe("applyEdit prepend", () => {
+    it("inserts after standard frontmatter", () => {
+        assert.equal(applyEdit("---\ntags: [a]\n---\n# Title", "prepend", "Hello"), "---\ntags: [a]\n---\nHello\n# Title");
+    });
+
+    it("inserts after empty frontmatter", () => {
+        assert.equal(applyEdit("---\n---\nbody", "prepend", "Hello"), "---\n---\nHello\nbody");
+    });
+
+    it("inserts after frontmatter-only notes without a trailing newline", () => {
+        assert.equal(applyEdit("---\ntags: [a]\n---", "prepend", "Hello"), "---\ntags: [a]\n---\nHello\n");
+        assert.equal(applyEdit("---\n---", "prepend", "Hello"), "---\n---\nHello\n");
+    });
+
+    it("preserves CRLF line endings in frontmatter with and without a trailing newline", () => {
+        assert.equal(applyEdit("---\r\ntags: [a]\r\n---\r\nbody", "prepend", "Hello"), "---\r\ntags: [a]\r\n---\r\nHello\nbody");
+        assert.equal(applyEdit("---\r\ntags: [a]\r\n---", "prepend", "Hello"), "---\r\ntags: [a]\r\n---\r\nHello\n");
+    });
+
+    it("handles trailing spaces or tabs on frontmatter delimiters", () => {
+        assert.equal(applyEdit("---  \ntags: [a]\n--- \t\nbody", "prepend", "Hello"), "---  \ntags: [a]\n--- \t\nHello\nbody");
+    });
+
+    it("stops at the first closing delimiter when the body has a horizontal rule", () => {
+        assert.equal(
+            applyEdit("---\ntags: [a]\n---\nbody\n---\nmore", "prepend", "Hello"),
+            "---\ntags: [a]\n---\nHello\nbody\n---\nmore",
+        );
+    });
+
+    it("prepends at the top for unclosed, malformed, or absent frontmatter", () => {
+        assert.equal(applyEdit("---\n# Title", "prepend", "Hello"), "Hello\n---\n# Title");
+        assert.equal(applyEdit("---\nfoo: bar\n----\nbody", "prepend", "Hello"), "Hello\n---\nfoo: bar\n----\nbody");
+        assert.equal(applyEdit("plain note", "prepend", "Hello"), "Hello\nplain note");
+        assert.equal(applyEdit("", "prepend", "Hello"), "Hello\n");
     });
 });

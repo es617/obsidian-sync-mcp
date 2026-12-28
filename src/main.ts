@@ -11,14 +11,19 @@ import { SearchIndex } from "./search.js";
 import { applyIndexChange, pruneGhosts } from "./index-sync.js";
 import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.js";
 import { readOnlyVault } from "./vault-readonly.js";
+import { readScopedVault } from "./vault-readscope.js";
 import { registerTools } from "./tools.js";
-import { parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
+import { describeFolders, parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
+import { describeReadScope, isReadable, parseReadFolders, readScopeWarnings, visibleWriteRules, type ReadScope } from "./read-scope.js";
 import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
+import { embedInNote } from "./embed.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
+import { noteLinker, parseNoteLinks, resolveOpenPage } from "./deeplink.js";
+import { mountOpenPage } from "./open-page.js";
 import { keepSseStreamsAlive, parseSseKeepAlive } from "./sse-keepalive.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
@@ -55,6 +60,19 @@ const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\
 /** Path of the MCP endpoint; the protected resource clients connect to is BASE_URL + MCP_ENDPOINT. */
 const MCP_ENDPOINT = "/mcp";
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
+// Note links go through BASE_URL/open when it is a public https URL (see deeplink.ts).
+let NOTE_LINKS_OPEN_PAGE: string | undefined;
+try {
+    const setting = parseNoteLinks(process.env.NOTE_LINKS);
+    NOTE_LINKS_OPEN_PAGE = resolveOpenPage(setting, process.env.BASE_URL ? BASE_URL : undefined);
+    console.log(NOTE_LINKS_OPEN_PAGE
+        ? `Note links: https, through ${NOTE_LINKS_OPEN_PAGE} (NOTE_LINKS=${setting}).`
+        : `Note links: obsidian:// (NOTE_LINKS=${setting}${setting === "auto" ? "; BASE_URL is not a public https URL" : ""}).`);
+} catch (err) {
+    console.error((err as Error).message);
+    process.exit(1);
+}
+const noteLink = noteLinker(VAULT_NAME, NOTE_LINKS_OPEN_PAGE);
 const READ_ONLY = process.env.READ_ONLY === "true";
 // Plugins (see plugins.ts): off unless PLUGINS names some, or is `all`.
 let PLUGINS: PluginPolicy;
@@ -64,14 +82,20 @@ try {
     console.error((err as Error).message);
     process.exit(1);
 }
+let READ_FOLDERS: ReadScope;
 let WRITE_FOLDERS: WriteScope;
 try {
-    WRITE_FOLDERS = parseWriteFolders(process.env.WRITE_FOLDERS);
+    READ_FOLDERS = parseReadFolders(process.env.READ_FOLDERS);
+    const writeFolders = parseWriteFolders(process.env.WRITE_FOLDERS);
+    WRITE_FOLDERS = visibleWriteRules(writeFolders, READ_FOLDERS);
+    for (const warning of [...readScopeWarnings(READ_FOLDERS), ...writeScopeWarnings(writeFolders)]) console.warn(warning);
+    if (READ_FOLDERS) console.log(`READ_FOLDERS: ${describeReadScope(READ_FOLDERS)}.`);
+    if (writeFolders && !READ_ONLY) console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
 } catch (err) {
     console.error((err as Error).message);
     process.exit(1);
 }
-for (const warning of writeScopeWarnings(WRITE_FOLDERS)) console.warn(warning);
+const isReadablePath = (path: string) => isReadable(path, READ_FOLDERS);
 
 // Attachments (images, PDFs, audio, video) are opt-in.
 const ATTACHMENTS_ENABLED = process.env.ATTACHMENTS_ENABLED === "true";
@@ -147,8 +171,12 @@ let vault: VaultBackend;
 
 if (VAULT_PATH) {
     const { LocalVault } = await import("./vault-local.js");
-    // The WRITE_FOLDERS check sees requested paths, so writes must not follow symlinks elsewhere.
-    vault = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null });
+    // The folder checks see requested paths, so neither writes nor reads may follow symlinks elsewhere.
+    const local = new LocalVault(VAULT_PATH, { refuseSymlinkWrites: WRITE_FOLDERS !== null || READ_FOLDERS !== null, hideSymlinks: READ_FOLDERS !== null, isReadable: isReadablePath });
+    for (const { folder, visible } of READ_FOLDERS ?? []) {
+        if (visible && (await local.crossesSymlink(folder))) console.warn(`READ_FOLDERS: '${folder}' is reached through a symlink, so nothing in it is shown. List the folder it leads to, if that is in the vault.`);
+    }
+    vault = local;
     console.log(`Local mode: ${VAULT_PATH}`);
 } else if (COUCHDB_URL) {
     if (!COUCHDB_PASSWORD) {
@@ -173,6 +201,7 @@ if (VAULT_PATH) {
         idDerivationKey: COUCHDB_ID_DERIVATION_KEY,
         caseSensitive: COUCHDB_CASE_SENSITIVE,
         pathNormalization,
+        isReadable: READ_FOLDERS ? isReadablePath : undefined,
     });
     console.log(`Remote mode: ${redactCredentials(COUCHDB_URL)}`);
 } else {
@@ -188,6 +217,9 @@ try {
 }
 console.log("Vault ready.");
 
+// Everything below sees only what READ_FOLDERS shows.
+vault = readScopedVault(vault, READ_FOLDERS);
+
 // READ_ONLY also hides the write tools (see registerTools); wrapping the backend
 // makes any write that bypasses the tools fail too.
 if (READ_ONLY) vault = readOnlyVault(vault);
@@ -199,7 +231,7 @@ const dataDir = join(baseDataDir, vaultId);
 
 // --- Search index ---
 const indexPath = join(dataDir, "search-index.json");
-const searchIndex = new SearchIndex(indexPath, COUCHDB_PASSPHRASE);
+const searchIndex = new SearchIndex(indexPath, COUCHDB_PASSPHRASE, isReadablePath);
 
 // Load persisted metadata from disk
 await searchIndex.loadFromDisk();
@@ -216,6 +248,9 @@ if (debugLogging) {
 // path-obfuscated vault until the full rebuild finishes.)
 if (searchIndex.size > 0 && searchIndex.contentCount < searchIndex.size) {
     console.log(`Persisted metadata for ${searchIndex.size} notes has no text; re-reading note bodies from the start so search_notes covers every note (metadata stays serveable meanwhile).`);
+    searchIndex.since = "0";
+} else if (searchIndex.size === 0) {
+    // Nothing indexed: resuming mid-feed would miss notes that READ_FOLDERS hid when the sequence was saved.
     searchIndex.since = "0";
 }
 
@@ -452,9 +487,12 @@ function startCouchDbWatcher() {
 
 // --- MCP Server ---
 const ATTACHMENT_INSTRUCTIONS = ATTACHMENTS_ENABLED
-    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Then embed the file in a note with ![[path]]."
+    ? " Images, PDFs, audio and video can be stored as attachments: whenever you can make an HTTP request, use create_attachment_upload and PUT the file to the returned URL; write_attachment (base64) is a slow fallback for tiny files only. Pass embed_in_note to append the file to a note in the same call, or embed it yourself with ![[path]]."
     : "";
-const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
+const LINK_INSTRUCTIONS = NOTE_LINKS_OPEN_PAGE
+    ? ` Every tool response includes a link that opens the note in Obsidian. Always show this link to the user using the format [${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...](${NOTE_LINKS_OPEN_PAGE}#vault=...&file=...) so it is both clickable and visible as a URL.`
+    : " Every tool response includes an Obsidian deep link. Always show this link to the user using the format [obsidian://open?vault=...&file=...](obsidian://open?vault=...&file=...) so it is both clickable and visible as a URL.";
+const BASE_INSTRUCTIONS = "Access and manage an Obsidian vault. You can read, write, list, search, move, and delete markdown notes." + ATTACHMENT_INSTRUCTIONS + LINK_INSTRUCTIONS;
 const serverOptions: ConstructorParameters<typeof FastMCP>[0] = {
     name: "obsidian-sync-mcp",
     version: process.env.npm_package_version ?? "0.0.0",
@@ -552,15 +590,21 @@ if (AUTH_TOKEN) {
     await auth.loadTokens();
 }
 
+// Static and public (it serves no data), so mounted whether or not auth is on.
+mountOpenPage(server.getApp());
+
 // --- Tools ---
-registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined);
+registerTools(server, vault, searchIndex, noteLink, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined);
 
 if (ATTACHMENTS_ENABLED) {
     const uploadRegistry = new UploadRegistry({ ttlMs: ATTACHMENT_UPLOAD_TTL_SECONDS * 1000 });
+    const logAttachmentError = (path: string, err: unknown) => {
+        console.error(`Attachment upload failed${debugLogging ? ` (${path})` : ""}: ${describeError(err, debugLogging)}`);
+    };
     registerAttachmentTools(server, {
         vault,
         searchIndex,
-        vaultName: VAULT_NAME,
+        noteLink,
         readOnly: READ_ONLY,
         writeFolders: WRITE_FOLDERS,
         allowedExtensions: ATTACHMENT_EXTENSIONS,
@@ -568,6 +612,7 @@ if (ATTACHMENTS_ENABLED) {
         base64MaxBytes: ATTACHMENT_INLINE_MAX_BYTES,
         registry: uploadRegistry,
         baseUrl: BASE_URL,
+        onEmbedError: logAttachmentError,
     });
     if (!READ_ONLY) {
         // The route has no other auth: the single-use token in the URL is the credential.
@@ -578,9 +623,8 @@ if (ATTACHMENTS_ENABLED) {
                 searchIndex.updateAttachment(path, size, Date.now());
                 if (debugLogging) console.log(`[debug] attachment upload: ${path} (${size} bytes)`);
             },
-            onError: (path, err) => {
-                console.error(`Attachment upload failed${debugLogging ? ` (${path})` : ""}: ${describeError(err, debugLogging)}`);
-            },
+            onEmbed: (path, embed) => embedInNote(vault, searchIndex, WRITE_FOLDERS, noteLink, path, embed, logAttachmentError),
+            onError: logAttachmentError,
         });
     }
     console.log(

@@ -132,9 +132,14 @@ export class AttachmentExistsError extends Error {
     }
 }
 
+/** The answer to a write at a path READ_FOLDERS hides: the same whether or not a file is there. */
+export const hiddenWriteMessage = (path: string) => `Write access denied: '${path}' is not in a writable folder.`;
+
 export interface VaultBackend {
     init(): Promise<void>;
     close(): Promise<void>;
+    /** Whether READ_FOLDERS shows `path`. Absent when the whole vault is readable. */
+    isReadable?(path: string): boolean;
     readNote(path: string): Promise<string | null>;
     writeNote(path: string, content: string, options?: NoteWriteOptions): Promise<boolean>;
     deleteNote(path: string): Promise<boolean>;
@@ -153,6 +158,15 @@ export interface VaultBackend {
      * other callers' edits written in the same write.
      */
     updateNote?(path: string, apply: (content: string) => string, options?: UpdateOptions): Promise<UpdateResult>;
+    /**
+     * Local mode only (a backend has this or updateNote): read the note, pass
+     * its text to `apply`, and write the result, as one step against this
+     * server's other writes, edits, deletes and moves of the note; `apply` may
+     * throw to refuse (its error propagates and nothing is written). Throws
+     * NoteNotFoundError when the note is absent. Returns the text written, or
+     * false when the write failed.
+     */
+    editNote?(path: string, apply: (content: string) => string): Promise<string | false>;
     /** Never replaces a note at `to`: throws NoteExistsError instead, checked in the same step as the move. */
     moveNote(from: string, to: string): Promise<boolean>;
     getMetadata(path: string): Promise<NoteInfo | null>;

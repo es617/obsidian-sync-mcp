@@ -9,12 +9,14 @@
 
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
-import { makeDeepLink } from "./deeplink.js";
+import type { NoteLink } from "./deeplink.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, AttachmentTooLargeError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
-import { allowedActions, checkWrite, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
+import { allowedActions, describeWriteScope, type WriteAction, type WriteScope } from "./write-scope.js";
+import { refuseWrite } from "./vault-readscope.js";
 import { validateAttachmentPath, attachmentExtension } from "./attachment-path.js";
 import { UPLOAD_ROUTE_PREFIX, type UploadRegistry } from "./uploads.js";
+import { embedParameters, parseEmbedArgs, checkEmbedTarget, embedInNote } from "./embed.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 export const LIST_ATTACHMENTS_DEFAULT_LIMIT = 100;
@@ -24,7 +26,8 @@ export const ATTACHMENT_WRITE_TOOLS = ["create_attachment_upload", "write_attach
 export interface AttachmentToolOptions {
     vault: VaultBackend;
     searchIndex: SearchIndex;
-    vaultName: string;
+    /** Builds the link shown for a note or attachment. */
+    noteLink: NoteLink;
     readOnly: boolean;
     writeFolders: WriteScope;
     allowedExtensions: ReadonlySet<string>;
@@ -35,6 +38,8 @@ export interface AttachmentToolOptions {
     registry: UploadRegistry;
     /** Public base URL of this server, used to build upload URLs. */
     baseUrl: string;
+    /** Called when editing the target note for embed_in_note throws unexpectedly. */
+    onEmbedError?: (note: string, err: unknown) => void;
 }
 
 /** Rough output-token cost of sending `bytes` as base64 (~3.3 characters per token). */
@@ -68,11 +73,11 @@ export function decodeBase64Strict(input: string): Uint8Array {
 }
 
 export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOptions) {
-    const { vault, searchIndex, vaultName, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, registry } = opts;
+    const { vault, searchIndex, noteLink, readOnly, writeFolders, allowedExtensions, maxBytes, base64MaxBytes, registry } = opts;
     const baseUrl = opts.baseUrl.replace(/\/+$/, "");
     const extList = [...allowedExtensions].sort().join(", ");
     const writeScopeNote = describeWriteScope(writeFolders);
-    const embedNote = " Add it to a note with an embed such as ![[path]] (edit_note).";
+    const embedNote = " Pass embed_in_note (and optional caption) to append ![[path]] to a note in the same call, or add it yourself with edit_note.";
 
     /** Validate against the configured allowlist; returns an error message or null. */
     const checkPath = (path: string): string | null => {
@@ -85,7 +90,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
     };
     /** Path validation, then each write action needed at `path`. */
     const checkWritable = (path: string, ...actions: WriteAction[]): string | null =>
-        checkPath(path) ?? actions.map((a) => checkWrite(path, a, writeFolders)).find((m) => m !== null) ?? null;
+        checkPath(path) ?? actions.map((a) => refuseWrite(vault, path, a, writeFolders)).find((m) => m !== null) ?? null;
     /**
      * Writing to a path that may not exist creates it; overwrite=true may also
      * replace a file there, so it needs update too.
@@ -116,7 +121,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             ];
             const backlinks = searchIndex.getAttachmentReferences(path);
             if (backlinks.length > 0) lines.push(`\nEmbedded or linked in: ${backlinks.join(", ")}`);
-            lines.push(`\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`);
+            lines.push(`\n[Open in Obsidian](${noteLink(path)})`);
             return lines.join("\n");
         },
     });
@@ -178,7 +183,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             const lines = shown.map((a) => {
                 const date = a.mtime ? new Date(a.mtime).toISOString().slice(0, 16) : "";
                 const used = a.refs.length === 0 ? "unreferenced" : a.refs.length === 1 ? `in ${a.refs[0]}` : `in ${a.refs.length} notes`;
-                return `- ${date} ${formatBytes(a.size)} [${a.path}](${makeDeepLink(vaultName, a.path)}) — ${used}`;
+                return `- ${date} ${formatBytes(a.size)} [${a.path}](${noteLink(a.path)}) — ${used}`;
             });
             return [header, ...lines].join("\n");
         },
@@ -198,17 +203,24 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             path: z.string().describe("Vault-relative destination path, e.g. 'Attachments/screenshot.png'. The extension decides how Obsidian shows the file."),
             size: z.coerce.number().int().positive().optional().describe("Exact file size in bytes, if known. The upload is rejected when it differs, which catches truncated uploads."),
             overwrite: z.boolean().optional().describe("Replace an existing file at path. Default false."),
+            ...embedParameters,
         }),
-        execute: async ({ path, size, overwrite }) => {
+        execute: async ({ path, size, overwrite, ...embedArgs }) => {
             const denied = checkWritable(path, ...writeActions(overwrite));
             if (denied) return denied;
+            const { request: embed, error: embedError } = parseEmbedArgs(embedArgs);
+            if (embedError) return embedError;
+            if (embed) {
+                const bad = await checkEmbedTarget(vault, path, embed, writeFolders);
+                if (bad) return bad;
+            }
             if (size !== undefined && size > maxBytes) {
                 return `File is ${formatBytes(size)}, over the upload limit of ${formatBytes(maxBytes)}.`;
             }
             if (!overwrite && (await vault.getAttachmentInfo(path))) return exists(path);
             let handle;
             try {
-                handle = registry.create({ path, overwrite: !!overwrite, expectedSize: size, maxBytes });
+                handle = registry.create({ path, overwrite: !!overwrite, expectedSize: size, maxBytes, embed: embed ?? undefined });
             } catch (err) {
                 return (err as Error).message;
             }
@@ -220,7 +232,9 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
                 "Send the raw bytes with PUT, for example:",
                 `curl -fsS -X PUT --data-binary @/path/to/local/file '${url}'`,
                 "",
-                `A 201 response with JSON {"path", "size", "embed"} means the file is saved. Then embed it in a note with: ![[${path}]]`,
+                embed
+                    ? `A 201 response with JSON {"path", "size", "embed", "embedded_in"} means the file is saved and embedded in ${embed.note}. If "embed_error" is set instead, the file is saved but the note was not changed.`
+                    : `A 201 response with JSON {"path", "size", "embed"} means the file is saved. Then embed it in a note with: ![[${path}]], or pass embed_in_note next time.`,
             ].join("\n");
         },
     });
@@ -238,10 +252,17 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             path: z.string().describe("Vault-relative destination path, e.g. 'Attachments/diagram.png'"),
             content_base64: z.string().max(base64MaxChars).describe("File content as base64 (a data: URL is accepted too)"),
             overwrite: z.boolean().optional().describe("Replace an existing file at path. Default false."),
+            ...embedParameters,
         }),
-        execute: async ({ path, content_base64, overwrite }) => {
+        execute: async ({ path, content_base64, overwrite, ...embedArgs }) => {
             const denied = checkWritable(path, ...writeActions(overwrite));
             if (denied) return denied;
+            const { request: embed, error: embedError } = parseEmbedArgs(embedArgs);
+            if (embedError) return embedError;
+            if (embed) {
+                const bad = await checkEmbedTarget(vault, path, embed, writeFolders);
+                if (bad) return bad;
+            }
             let data: Uint8Array;
             try {
                 data = decodeBase64Strict(content_base64);
@@ -261,7 +282,10 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             }
             if (!ok) return `Failed to write attachment: ${path}`;
             searchIndex.updateAttachment(path, data.byteLength, Date.now());
-            return `Attachment saved: ${path} (${formatBytes(data.byteLength)})\nEmbed: ![[${path}]]\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            const saved = `Attachment saved: ${path} (${formatBytes(data.byteLength)})\nEmbed: ![[${path}]]\n[Open in Obsidian](${noteLink(path)})`;
+            if (!embed) return saved;
+            const placed = await embedInNote(vault, searchIndex, writeFolders, noteLink, path, embed, opts.onEmbedError);
+            return `${saved}\n${placed.message}`;
         },
     });
 
@@ -320,7 +344,7 @@ export function registerAttachmentTools(server: FastMCP, opts: AttachmentToolOpt
             searchIndex.updateAttachment(to, source.size, Date.now());
             const backlinks = searchIndex.getAttachmentReferences(from);
             const note = backlinks.length > 0 ? `\nThese notes still embed the old path: ${backlinks.join(", ")}` : "";
-            return `Moved: ${from} → ${to}\nEmbed: ![[${to}]]${note}\n[Open in Obsidian](${makeDeepLink(vaultName, to)})`;
+            return `Moved: ${from} → ${to}\nEmbed: ![[${to}]]${note}\n[Open in Obsidian](${noteLink(to)})`;
         },
     });
 }

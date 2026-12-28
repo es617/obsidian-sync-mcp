@@ -8,6 +8,7 @@ import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
 import { SearchIndex } from "./search.js";
 import { AttachmentTooLargeError, AttachmentMoveIncompleteError } from "./vault-backend.js";
 import { parseWriteFolders } from "./write-scope.js";
+import { noteLinker } from "./deeplink.js";
 
 type Tool = { name: string; description: string; parameters: any; execute: (args: any) => Promise<string> };
 
@@ -23,7 +24,7 @@ function setup(overrides: Partial<AttachmentToolOptions> = {}) {
     registerAttachmentTools(server as any, {
         vault,
         searchIndex,
-        vaultName: "V",
+        noteLink: noteLinker("V"),
         readOnly: false,
         writeFolders: null,
         allowedExtensions: new Set(SUPPORTED_ATTACHMENT_EXTENSIONS),

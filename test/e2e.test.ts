@@ -4,7 +4,7 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, unlink, readFile } from "fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, unlink, readFile, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawn, type ChildProcess } from "child_process";
@@ -243,6 +243,85 @@ describe("E2E: BASE_URL with a trailing slash (#75)", () => {
             assert.equal(mcpMeta.resource, BASE);
         } finally {
             await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+});
+
+describe("E2E: note links and the /open page (#96)", () => {
+    /** Start the server with `env` added; resolves with its exit code and stderr. */
+    async function startupFailure(env: Record<string, string>): Promise<{ code: unknown; stderr: string }> {
+        const child = spawn(NODE_BIN, ["dist/main.js"], {
+            env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: vaultDir, ...env },
+            stdio: "pipe",
+        });
+        let stderr = "";
+        child.stderr?.on("data", (d) => { stderr += d.toString(); });
+        const code = await new Promise((r) => child.on("exit", r));
+        return { code, stderr };
+    }
+
+    it("serves /open without auth, with its security headers", async () => {
+        const resp = await fetch(`http://localhost:${PORT}/open?file=EVIL_MARKER`);
+        assert.equal(resp.status, 200);
+        assert.equal(resp.headers.get("content-type"), "text/html; charset=UTF-8");
+        assert.match(resp.headers.get("content-security-policy") ?? "", /^default-src 'none'; script-src 'sha256-[^']+'; style-src 'sha256-[^']+'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'$/);
+        assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(resp.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(resp.headers.get("cache-control"), "public, max-age=3600");
+        const body = await resp.text();
+        assert.ok(body.includes("Open in Obsidian"));
+        assert.ok(!body.includes("EVIL_MARKER"));
+    });
+
+    it("links with obsidian:// when BASE_URL isn't a public https URL", async () => {
+        assert.match(await callTool("read_note", { path: "Welcome.md" }), /^\[Open in Obsidian\]\(obsidian:\/\/open\?vault=TestVault&file=Welcome\)/);
+        assert.ok(lastInitResult.result.instructions.includes("[obsidian://open?vault=...&file=...]"));
+        assert.ok(serverLogs.includes("Note links: obsidian:// (NOTE_LINKS=auto; BASE_URL is not a public https URL)."));
+    });
+
+    it("links through BASE_URL/open when BASE_URL is public https, keeping its path", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "Test Vault", BASE_URL: "https://example.com/notes/" });
+        try {
+            const page = "https://example.com/notes/open";
+            assert.match(await callTool("read_note", { path: "daily/2026-03-24.md" }), /^\[Open in Obsidian\]\(https:\/\/example\.com\/notes\/open#vault=Test%20Vault&file=daily%2F2026-03-24\)/);
+            assert.match(await callTool("search_notes", { terms: ["Daily"] }), /\(https:\/\/example\.com\/notes\/open#vault=Test%20Vault&file=daily%2F2026-03-24\)/);
+            const instructions: string = lastInitResult.result.instructions;
+            assert.ok(instructions.includes(`[${page}#vault=...&file=...](${page}#vault=...&file=...)`));
+            assert.ok(!instructions.includes("obsidian://"));
+            assert.ok(serverLogs.includes(`Note links: https, through ${page} (NOTE_LINKS=auto).`));
+            assert.equal((await fetch(`http://localhost:${PORT}/open`)).status, 200);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+
+    it("NOTE_LINKS=obsidian keeps obsidian:// links with a public https BASE_URL", async () => {
+        await stopServer();
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", BASE_URL: "https://example.com", NOTE_LINKS: "obsidian" });
+        try {
+            assert.match(await callTool("read_note", { path: "Welcome.md" }), /^\[Open in Obsidian\]\(obsidian:\/\/open\?vault=TestVault&file=Welcome\)/);
+        } finally {
+            await stopServer();
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        }
+    });
+
+    it("an invalid NOTE_LINKS, or NOTE_LINKS=https without an http(s) BASE_URL, stops the server", async () => {
+        await stopServer();
+        try {
+            for (const [env, message] of [
+                [{ NOTE_LINKS: "always" }, 'NOTE_LINKS must be "auto", "https" or "obsidian" (got "always").'],
+                [{ NOTE_LINKS: "https" }, "NOTE_LINKS=https needs BASE_URL, the URL clients reach this server at."],
+                [{ NOTE_LINKS: "https", BASE_URL: "example.com" }, 'NOTE_LINKS=https needs BASE_URL to be an http(s) URL (got "example.com").'],
+            ] as const) {
+                const { code, stderr } = await startupFailure(env);
+                assert.equal(code, 1, JSON.stringify(env));
+                assert.ok(stderr.includes(message), stderr);
+            }
+        } finally {
             await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
         }
     });
@@ -706,6 +785,21 @@ describe("E2E: attachments", () => {
         assert.ok(meta.includes("Embedded or linked in: Welcome.md"), meta);
     });
 
+    it("uploads a file with embed_in_note and appends it with an escaped caption", async () => {
+        await callTool("write_note", { path: "Talks/Conf.md", content: "# Conf\nSlides:" });
+        const out = await callTool("create_attachment_upload", {
+            path: "Talks/img/dot.png", embed_in_note: "Talks/Conf.md", caption: "Agenda *v1*",
+        });
+        const url = out.match(/http:\/\/\S+\/attachments\/upload\/[A-Za-z0-9_-]+/)![0];
+        const resp = await fetch(url, { method: "PUT", body: png });
+        assert.equal(resp.status, 201);
+        assert.equal((await resp.json()).embedded_in, "Talks/Conf.md");
+        const note = await callTool("read_note", { path: "Talks/Conf.md" });
+        assert.ok(note.includes("# Conf\nSlides:\n\n![[Talks/img/dot.png]]\n*Agenda \\*v1\\**\n"), note);
+        await callTool("delete_attachment", { path: "Talks/img/dot.png" });
+        await callTool("delete_note", { path: "Talks/Conf.md" });
+    });
+
     it("rejects an upload over ATTACHMENT_MAX_BYTES and writes nothing", async () => {
         const out = await callTool("create_attachment_upload", { path: "Attachments/big.pdf" });
         const url = out.match(/http:\/\/\S+\/attachments\/upload\/[A-Za-z0-9_-]+/)![0];
@@ -836,7 +930,6 @@ describe("E2E: WRITE_FOLDERS permissions", () => {
     });
 
     it("refuses writes through a symlink while WRITE_FOLDERS is set", async () => {
-        const { symlink } = await import("fs/promises");
         await mkdir(join(vaultDir, "Raw"), { recursive: true });
         await mkdir(join(vaultDir, "MCP"), { recursive: true });
         await writeFile(join(vaultDir, "Raw/linked.md"), "original");
@@ -1190,6 +1283,18 @@ describe("E2E: no-auth Host allowlist (DNS-rebinding)", () => {
         assert.equal(await initializeWithHost(`127.0.0.1:${PORT}`, `http://localhost:${PORT}`), 200);
     });
 
+    it("serves /open whatever the Host (it holds no data)", async () => {
+        const status = await new Promise<number>((resolve, reject) => {
+            const req = httpRequest({ host: "127.0.0.1", port: PORT, path: "/open", headers: { Host: "notes.example.com" } }, (res) => {
+                res.resume();
+                res.on("end", () => resolve(res.statusCode ?? 0));
+            });
+            req.on("error", reject);
+            req.end();
+        });
+        assert.equal(status, 200);
+    });
+
     it("honors MCP_ALLOWED_HOSTS", async () => {
         await stopServer();
         await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", MCP_AUTH_TOKEN: "", MCP_ALLOWED_HOSTS: "myhost.local" });
@@ -1340,6 +1445,73 @@ describe("plugins at startup", () => {
             assert.match(output, /plugin directory .* is inside VAULT_PATH/);
         } finally {
             await rm(inVault, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("E2E: READ_FOLDERS", () => {
+    async function waitFor(done: () => Promise<boolean>): Promise<void> {
+        for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) if (await done()) return;
+        throw new Error("timed out");
+    }
+
+    it("hides a folder that an earlier run indexed, and follows changes without showing it", async () => {
+        await stopServer();
+        await mkdir(join(vaultDir, "Vaulted"), { recursive: true });
+        await writeFile(join(vaultDir, "Vaulted/hush.md"), "---\ntags: [hushtag]\n---\npersimmon");
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault" });
+        await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("Vaulted/hush.md"));
+
+        await stopServer();
+        const saved = Number([...serverLogs.matchAll(/Search index saved to disk \((\d+) notes/g)].at(-1)![1]);
+        await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", READ_FOLDERS: "/,Vaulted:none" });
+        assert.ok(serverLogs.includes("READ_FOLDERS: reads restricted to /, except Vaulted/."), serverLogs);
+        // Dropped while loading, not only by the rebuild after it: the saved metadata is served meanwhile.
+        assert.ok(serverLogs.includes(`Search metadata loaded from disk (${saved - 1} notes`), `${saved} saved before; ${serverLogs}`);
+        await writeFile(join(vaultDir, "Vaulted/hush-live.md"), "persimmon");
+        await writeFile(join(vaultDir, "shown.md"), "a marker");
+        await waitFor(async () => (await callTool("list_notes", { limit: 1000 })).includes("shown.md"));
+        for (const [name, args] of [["list_notes", { limit: 1000 }], ["list_folders", {}], ["list_tags", {}], ["search_notes", { terms: ["persimmon"] }]] as const) {
+            assert.doesNotMatch(await callTool(name, args), /hush|vaulted/i, name);
+        }
+        assert.equal(await callTool("read_note", { path: "Vaulted/hush.md" }), "Note not found: Vaulted/hush.md");
+        assert.match(await callTool("write_note", { path: "Vaulted/hush.md", content: "x" }), /^Write access denied/);
+        assert.match(await readFile(join(vaultDir, "Vaulted/hush.md"), "utf-8"), /persimmon/);
+        const listed = await mcpCall("tools/list", {});
+        assert.doesNotMatch(JSON.stringify(listed), /vaulted/i);
+    });
+
+    it("shows and writes nothing through a symlink, and warns about one in the list", async () => {
+        await stopServer();
+        await symlink("Vaulted", join(vaultDir, "Linked"));
+        try {
+            await startServer({ VAULT_PATH: vaultDir, VAULT_NAME: "TestVault", READ_FOLDERS: "/,Linked,none,Vaulted:none" });
+            assert.match(serverLogs, /READ_FOLDERS: 'Linked' is reached through a symlink, so nothing in it is shown/);
+            assert.match(serverLogs, /READ_FOLDERS: 'none' is read as a readable folder named 'none\/'/);
+            assert.equal(await callTool("read_note", { path: "Linked/hush.md" }), "Note not found: Linked/hush.md");
+            assert.match(await callTool("write_note", { path: "Linked/hush.md", content: "x" }), /Write access denied: 'Linked\/hush\.md' is not in a writable folder/);
+            assert.match(await readFile(join(vaultDir, "Vaulted/hush.md"), "utf-8"), /persimmon/);
+        } finally {
+            await rm(join(vaultDir, "Linked"), { force: true });
+        }
+    });
+
+    it("refuses to start on a configuration that can't be meant", async () => {
+        await stopServer();
+        for (const [env, message] of [
+            [{ READ_FOLDERS: "Private:none" }, "READ_FOLDERS hides the whole vault"],
+            [{ READ_FOLDERS: "Private:hide" }, "READ_FOLDERS: unknown permission 'hide'"],
+            [{ READ_FOLDERS: "/,Private:none", WRITE_FOLDERS: "Private" }, "WRITE_FOLDERS: 'Private' is writable but hidden by READ_FOLDERS"],
+        ] as const) {
+            const child = spawn(NODE_BIN, ["dist/main.js"], { env: { ...process.env, PORT: String(PORT), MCP_AUTH_TOKEN: AUTH, VAULT_PATH: vaultDir, ...env }, stdio: "pipe" });
+            let stderr = "";
+            child.stderr?.on("data", (data) => { stderr += data.toString(); });
+            // A server that starts after all would never exit: stop it, so the test fails instead of hanging.
+            const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+            const code = await new Promise((r) => child.on("exit", r));
+            clearTimeout(timer);
+            assert.equal(code, 1, message);
+            assert.ok(stderr.includes(message), stderr);
         }
     });
 });

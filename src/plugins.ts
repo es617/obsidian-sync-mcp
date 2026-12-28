@@ -13,7 +13,7 @@
  * plugin adds tools with `ctx.addTool` (same shape as a built-in FastMCP
  * tool) during setup only, never under a built-in tool's name, and reaches
  * the vault only through `ctx.vault`, whose writes go through the built-in
- * tools' own write paths in tools.ts (READ_ONLY, WRITE_FOLDERS with its
+ * tools' own write paths in tools.ts (READ_ONLY, READ_FOLDERS, WRITE_FOLDERS with its
  * create / update / delete permissions, the same answers, the search index
  * kept current).
  *
@@ -56,7 +56,8 @@ export interface PluginVault {
      * must return a string and may run more than once (CouchDB retries), so it
      * must have no side effects. In CouchDB mode edits queued on one note are
      * written together, so the text `apply` gets can already hold other
-     * callers' edits, and so can the text returned.
+     * callers' edits, and so can the text returned. In local mode edits of one
+     * note take turns.
      */
     editNote(path: string, apply: (content: string) => string): Promise<string>;
     deleteNote(path: string): Promise<void>;
