@@ -7,9 +7,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir, writeFile, unlink, readFile, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { spawn, type ChildProcess } from "child_process";
+import { spawn, execFileSync, type ChildProcess } from "child_process";
 import { existsSync, readFileSync } from "fs";
 import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import { createHash, randomBytes } from "node:crypto";
 
 const PORT = 9877;
@@ -151,6 +152,57 @@ describe("E2E: Auth", () => {
         assert.equal(resp.status, 401);
         assert.ok(resp.headers.get("www-authenticate")?.includes("resource_metadata="));
         assert.ok(!(await resp.text()).includes("byte length"));
+    });
+});
+
+describe("E2E: request bodies from unauthenticated clients (GHSA-fj8h-6r5f-7p47)", () => {
+    /** POST a chunked body over a raw socket, `frames` chunks per write; Infinity never ends it. */
+    function chunkedPost(path: string, frames: number, frame = "1\r\na\r\n", perWrite = 1000) {
+        return new Promise<{ head: string; closedAfter: number }>((resolve) => {
+            const started = Date.now();
+            let head = "", sent = 0;
+            const socket = connect(PORT, "127.0.0.1", () => {
+                socket.write(`POST ${path} HTTP/1.1\r\nHost: localhost:${PORT}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n`);
+                const pump = () => {
+                    while (sent < frames && socket.writable) {
+                        sent += perWrite;
+                        if (!socket.write(frame.repeat(perWrite))) return void socket.once("drain", pump);
+                    }
+                    if (sent >= frames && socket.writable) socket.write("0\r\n\r\n");
+                };
+                pump();
+            });
+            socket.on("data", (d) => {
+                head += d;
+                if (frames !== Infinity && /\r\n\r\n/.test(head)) socket.destroy();
+            });
+            socket.on("error", () => {});
+            socket.on("close", () => resolve({ head, closedAfter: Date.now() - started }));
+        });
+    }
+    const rssMb = () => Number(execFileSync("ps", ["-o", "rss=", "-p", String(server.pid)]).toString().trim()) / 1024;
+
+    it("an OAuth endpoint answers 413 and disconnects a client that keeps streaming", async () => {
+        const { head, closedAfter } = await chunkedPost("/oauth/register", Infinity, `4000\r\n${" ".repeat(0x4000)}\r\n`, 1);
+        assert.match(head, /^HTTP\/1\.1 413/);
+        assert.match(head, /connection: close/i);
+        assert.ok(closedAfter < 5000, `closed after ${closedAfter} ms`);
+    });
+
+    it("bodies sent one byte per chunk don't grow memory", async () => {
+        // 20 bodies just under the 64 KB limit, one byte per chunk. Keeping each
+        // chunk took some 300 MB here; one buffer per body, a few MB.
+        const before = rssMb();
+        let peak = before;
+        const sampler = setInterval(() => { peak = Math.max(peak, rssMb()); }, 100);
+        try {
+            const results = await Promise.all(Array.from({ length: 20 }, () => chunkedPost("/oauth/register", 64_000)));
+            for (const { head } of results) assert.match(head, /^HTTP\/1\.1 \d{3}/);
+        } finally {
+            clearInterval(sampler);
+        }
+        peak = Math.max(peak, rssMb());
+        assert.ok(peak - before < 100, `RSS grew from ${before.toFixed(0)} to ${peak.toFixed(0)} MB`);
     });
 });
 

@@ -709,6 +709,7 @@ describe("OAuth request bodies", () => {
         for (const path of ["/oauth/register", "/oauth/approve", "/oauth/token"]) {
             const declared = await app.request(path, { method: "POST", headers: { ...headers, "Content-Length": String(big.length) }, body: big });
             assert.equal(declared.status, 413, path);
+            assert.equal(declared.headers.get("connection"), "close", path);
             const streamed = await app.request(path, { method: "POST", headers, body: new Blob([big]).stream(), duplex: "half" } as RequestInit);
             assert.equal(streamed.status, 413, `${path} streamed`);
         }

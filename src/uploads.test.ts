@@ -1,5 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { Hono } from "hono";
 import { UploadRegistry, mountAttachmentUpload, readBodyLimited, BodyTooLargeError, UPLOAD_ROUTE_PREFIX } from "./uploads.js";
 import { memoryAttachments } from "./attachment-test-fixtures.js";
@@ -15,6 +17,23 @@ function setup(opts: { now?: () => number } = {}) {
 }
 
 const bytes = (n: number) => new Uint8Array(Array.from({ length: n }, (_, i) => i % 256));
+
+/** A body sent in chunks of the given sizes, cycling, `total` bytes in all; calls onEnd before it closes. */
+const chunked = (total: number, sizes: number[], onEnd?: () => void) => {
+    const data = bytes(total);
+    let at = 0, i = 0;
+    return {
+        data,
+        body: new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+                if (at >= total) { onEnd?.(); ctrl.close(); return; }
+                const n = Math.min(sizes[i++ % sizes.length], total - at);
+                ctrl.enqueue(data.slice(at, at + n));
+                at += n;
+            },
+        }),
+    };
+};
 
 describe("UploadRegistry", () => {
     it("issues unguessable single-use tokens", () => {
@@ -78,9 +97,50 @@ describe("readBodyLimited", () => {
         const body = new Response(bytes(11)).body;
         await assert.rejects(() => readBodyLimited(body, 10), BodyTooLargeError);
     });
+
+    it("accepts a body of exactly the limit, one byte per chunk, and rejects one byte more", async () => {
+        const exact = chunked(1000, [1]);
+        assert.deepEqual(await readBodyLimited(exact.body, 1000), exact.data);
+        await assert.rejects(() => readBodyLimited(chunked(1001, [1]).body, 1000), BodyTooLargeError);
+    });
+
+    it("keeps multi-MB bodies byte-exact across uneven chunks", async () => {
+        const { body, data } = chunked(5 * 1024 * 1024 + 7, [1, 3, 65536, 100_000, 17]);
+        const out = await readBodyLimited(body, 20 * 1024 * 1024);
+        assert.equal(out.byteLength, data.byteLength);
+        assert.ok(Buffer.from(out.buffer, out.byteOffset, out.byteLength).equals(data));
+        assert.equal(out.buffer.byteLength, out.byteLength, "no spare capacity is handed out");
+    });
+
+    it("does not keep an object per chunk", async () => {
+        // Holding 256 Ki one-byte chunks retains some 60 MB; one growing buffer stays near the body size.
+        setFlagsFromString("--expose-gc");
+        const gc = runInNewContext("gc") as () => void;
+        const limit = 256 * 1024;
+        const used = () => {
+            gc();
+            const m = process.memoryUsage();
+            return m.heapUsed + m.arrayBuffers;
+        };
+        let grown = 0;
+        const { body } = chunked(limit, [1], () => { grown = used() - before; });
+        const before = used();
+        await readBodyLimited(body, limit);
+        assert.ok(grown < 32 * limit, `memory grew by ${grown} bytes for a ${limit}-byte body`);
+    });
 });
 
 describe("upload route", () => {
+    it("writes a multi-MB body sent in small chunks byte-exact", async () => {
+        const { registry, files, put } = setup();
+        const size = 3 * 1024 * 1024 + 1;
+        const { body, data } = chunked(size, [1, 4096, 4096, 4096]);
+        const h = registry.create({ path: "big.png", overwrite: false, expectedSize: size, maxBytes: 20 * 1024 * 1024 });
+        const res = await put(h.token, body);
+        assert.equal(res.status, 201);
+        assert.deepEqual(files.get("big.png")?.data, data);
+    });
+
     it("writes the raw bytes to the handle's path and returns the embed", async () => {
         const { registry, files, put } = setup();
         const h = registry.create({ path: "Attachments/s.png", overwrite: false, maxBytes: 100 });
