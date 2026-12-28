@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Security
+- **Unauthenticated requests can no longer exhaust the server's memory with large bodies** (GHSA-fj8h-6r5f-7p47). Thanks @Squixx.
 - `GET`/`DELETE` on the MCP endpoint and the legacy `POST /messages` now check the token like `POST /mcp`; a known session id was enough before (#97). Thanks @Squixx.
 
 ### Changed

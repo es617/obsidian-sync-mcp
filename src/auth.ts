@@ -175,7 +175,8 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
 
     app.use("/oauth/*", async (c, next) => {
         if (c.req.method === "POST") {
-            const tooLarge = () => c.json({ error: "invalid_request", error_description: "Request body too large" }, 413);
+            // Closing the connection stops the rest of the body from being read.
+            const tooLarge = () => c.json({ error: "invalid_request", error_description: "Request body too large" }, 413, { Connection: "close" });
             // Refused from the header alone when it says so, else cut off while reading.
             if (Number(c.req.header("content-length")) > MAX_OAUTH_BODY_BYTES) return tooLarge();
             try {

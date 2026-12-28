@@ -13,7 +13,8 @@
  * POST to the MCP endpoint is checked here as well: mcp-proxy authenticates it,
  * but only after it has read the whole body into memory, without a limit, so
  * anyone could make the server run out of memory. Refused here, the body is
- * never kept. mcp-proxy then checks the token a second time.
+ * never kept, and the connection is closed. mcp-proxy then checks the token a
+ * second time.
  *
  * mcp-proxy has no hook in front of these routes, so the request listener it
  * hands to http.createServer is wrapped, once per process. Remove this once
@@ -37,13 +38,21 @@ export function needsGate(method: string | undefined, url: string | undefined, e
     }
 }
 
-export function gateListener(listener: RequestListener, authorize: Authorize, endpoint: string): RequestListener {
+/**
+ * How long the body of a refused request is still read, and dropped, before
+ * the connection is closed. A client that sends its whole body before it reads
+ * the answer, such as an expired token on a large tool call, then gets the 401
+ * and can refresh, rather than a reset connection.
+ */
+export const REFUSED_BODY_DRAIN_MS = 10_000;
+
+export function gateListener(listener: RequestListener, authorize: Authorize, endpoint: string, drainMs = REFUSED_BODY_DRAIN_MS): RequestListener {
     return async (req, res) => {
         if (needsGate(req.method, req.url, endpoint)) {
             try {
                 await authorize(req);
             } catch (err) {
-                await refuse(req, res, err);
+                await refuse(req, res, err, drainMs);
                 return;
             }
         }
@@ -51,15 +60,32 @@ export function gateListener(listener: RequestListener, authorize: Authorize, en
     };
 }
 
-async function refuse(req: IncomingMessage, res: ServerResponse, err: unknown): Promise<void> {
+async function refuse(req: IncomingMessage, res: ServerResponse, err: unknown, drainMs: number): Promise<void> {
     // As mcp-proxy does on its own 401s, so a browser client can read the answer.
     if (req.headers.origin) res.setHeader("Access-Control-Allow-Origin", "*");
-    if (!(err instanceof Response)) {
+    let status = 401;
+    let headers: Record<string, string> = {};
+    let text = "Unauthorized";
+    if (err instanceof Response) {
+        status = err.status;
+        headers = Object.fromEntries(err.headers);
+        text = await err.text();
+    } else {
         console.error("Authentication error:", err);
-        res.writeHead(401).end("Unauthorized");
-        return;
     }
-    res.writeHead(err.status, Object.fromEntries(err.headers)).end(await err.text());
+    // The whole answer goes out now, but the response ends, and with it the
+    // connection, only once the body is through or drainMs has passed. The
+    // body is never kept, and nobody can keep streaming one.
+    res.writeHead(status, { ...headers, "Content-Length": String(Buffer.byteLength(text)), Connection: "close" });
+    res.write(text);
+    const close = () => {
+        clearTimeout(timer);
+        res.end();
+    };
+    const timer = setTimeout(close, drainMs);
+    req.once("end", close);
+    req.once("error", close);
+    req.resume();
 }
 
 const INSTALLED = Symbol.for("obsidian-sync-mcp.request-gate");
