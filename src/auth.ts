@@ -13,7 +13,7 @@
  * No external identity provider needed.
  */
 
-import { randomUUID, randomBytes, createHash, timingSafeEqual } from "crypto";
+import { randomUUID, randomBytes, createHash, scryptSync, timingSafeEqual } from "crypto";
 import { readFile, writeFile, mkdir, chmod } from "fs/promises";
 import { dirname } from "path";
 import type { Hono } from "hono";
@@ -66,6 +66,11 @@ export function safeEqual(a: string, b: string): boolean {
     return timingSafeEqual(da, db);
 }
 
+/** `<salt>:<scrypt hash>` of the password, to tell after a restart whether it changed. */
+function passwordCheck(password: string, salt = randomBytes(16).toString("hex")): string {
+    return `${salt}:${scryptSync(password, salt, 32).toString("hex")}`;
+}
+
 export interface AuthHandle {
     validateToken: (auth: string | undefined) => boolean;
     /** Whether the header carries an access token this server issued, even an expired one. */
@@ -81,6 +86,7 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
     const tokens = new Map<string, TokenRecord>();
     const refreshTokens = new Map<string, TokenRecord>();
     const clients = new Map<string, RegisteredClient>();
+    const savedPasswordCheck = persistPath ? passwordCheck(password) : "";
 
     // Cleanup expired pending auths and CSRF tokens
     function cleanupPending() {
@@ -109,6 +115,7 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             const activeTokens = [...tokens.entries()].filter(([, r]) => r.expiresAt > now);
             const activeRefresh = [...refreshTokens.entries()].filter(([, r]) => r.refreshExpiresAt > now);
             const data = JSON.stringify({
+                passwordCheck: savedPasswordCheck,
                 tokens: Object.fromEntries(activeTokens),
                 refreshTokens: Object.fromEntries(activeRefresh),
                 clients: Object.fromEntries(clients),
@@ -524,6 +531,16 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                 const raw = await readFile(persistPath, "utf-8");
                 const data = JSON.parse(raw);
                 const now = Date.now();
+                // Tokens were issued for the password they were saved with, so
+                // changing MCP_AUTH_TOKEN signs every client out. Registrations
+                // stay: clients keep their client_id and only log in again.
+                // A file from before this check has none, and is kept.
+                const check = data.passwordCheck;
+                const changed = typeof check === "string" && !safeEqual(check, passwordCheck(password, check.split(":")[0]));
+                if (changed) {
+                    data.tokens = data.refreshTokens = {};
+                    console.log("MCP_AUTH_TOKEN changed: saved OAuth tokens dropped, clients must sign in again.");
+                }
                 for (const [k, v] of Object.entries(data.tokens ?? {})) {
                     const record = v as TokenRecord;
                     if (record.accessToken && record.refreshToken && record.expiresAt > now) tokens.set(k, record);
@@ -536,6 +553,8 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                     const client = v as RegisteredClient;
                     if (client.clientId && client.redirectUris) clients.set(k, client);
                 }
+                // So going back to the old password doesn't bring them back.
+                if (changed) await persist();
                 console.log(`Auth tokens loaded from disk (${tokens.size} sessions).`);
                 return tokens.size > 0;
             } catch {
