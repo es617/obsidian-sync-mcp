@@ -388,7 +388,7 @@ A streamable-HTTP session (`/mcp`) normally ends only when its client sends `DEL
 Also:
 
 - A session whose `initialize` the server rejected (for example HTTP 406, when `Accept` lacks `text/event-stream`) has no id, so no client can delete it. It is closed after 60 seconds, or after the idle timeout if that is shorter, also when the timeout is off.
-- Legacy `/sse` sessions are never closed for being idle: their `POST /messages` requests don't go through authentication, so they would look idle while busy. They end when their `GET` stream closes.
+- Legacy `/sse` sessions are never closed for being idle: their `POST /messages` requests aren't counted as activity, so they would look idle while busy. They end when their `GET` stream closes.
 - Two of these rely on internals of mcp-proxy and the MCP SDK. Each session's store is attached by replacing the SDK transport's private `_webStandardTransport._eventStore` when FastMCP emits `connect`. If a dependency update changes that shape, the server logs a warning once and that session stores and resumes nothing (no memory growth, and never another session's messages); the same check is what tells an `/mcp` session from an `/sse` one. Removing a rejected session relies on FastMCP's `sessions` getter returning its live list. `npm run test:session-lifecycle` catches a change in either.
 
 ---

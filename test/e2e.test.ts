@@ -141,6 +141,43 @@ describe("E2E: Auth", () => {
     });
 });
 
+describe("E2E: a session id is not a credential", () => {
+    const origin = `http://localhost:${PORT}`;
+    const token = { Authorization: `Bearer ${AUTH}` };
+
+    it("GET and DELETE on the MCP endpoint need the token", async () => {
+        const session = { "mcp-session-id": sessionId, Accept: "text/event-stream" };
+        for (const method of ["GET", "DELETE"]) {
+            const resp = await fetch(BASE, { method, headers: session });
+            assert.equal(resp.status, 401, method);
+            assert.ok(resp.headers.get("www-authenticate")?.includes("resource_metadata="));
+        }
+        // The refused DELETE ended nothing, and with the token the stream opens.
+        assert.ok(await callTool("list_folders"));
+        const ctrl = new AbortController();
+        const stream = await fetch(BASE, { headers: { ...session, ...token }, signal: ctrl.signal });
+        assert.equal(stream.status, 200);
+        ctrl.abort();
+    });
+
+    it("POST /messages of a legacy /sse session needs the token", async () => {
+        const ctrl = new AbortController();
+        const sse = await fetch(`${origin}/sse`, { headers: token, signal: ctrl.signal });
+        const first = new TextDecoder().decode((await sse.body!.getReader().read()).value);
+        const endpoint = /data: (\/messages\?sessionId=\S+)/.exec(first)?.[1];
+        assert.ok(endpoint, first);
+        const post = async (headers: Record<string, string>) => (await fetch(origin + endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+        })).status;
+        assert.equal(await post({}), 401);
+        assert.equal(await post({ Authorization: "Bearer nope" }), 401);
+        assert.equal(await post(token), 202);
+        ctrl.abort();
+    });
+});
+
 describe("E2E: OAuth resource metadata for the MCP endpoint (#75)", () => {
     const origin = `http://localhost:${PORT}`;
     const sdkAuth = "@modelcontextprotocol/sdk/client/auth.js";

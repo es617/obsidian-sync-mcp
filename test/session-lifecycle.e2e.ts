@@ -512,8 +512,8 @@ async function sseScenario(port: number): Promise<void> {
         }
         const endpoint = /data: (\/messages\?sessionId=\S+)/.exec(text)?.[1];
         if (r.status !== 200 || !endpoint) { report("sse", false, `GET /sse: HTTP ${r.status}, no endpoint event`); return; }
-        // Legacy /sse: POST /messages carries no token and never reaches authenticate.
-        const send = async (body: unknown) => (await fetch(base + endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status;
+        // Legacy /sse: POST /messages needs the token too (request-gate.ts), but isn't counted as activity.
+        const send = async (body: unknown) => (await fetch(base + endpoint, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${AUTH}` }, body: JSON.stringify(body) })).status;
         const statuses = [await send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "sse", version: "1" } } })];
         await send({ jsonrpc: "2.0", method: "notifications/initialized" });
         for (let i = 0; i < 14; i++) { statuses.push(await send({ jsonrpc: "2.0", id: 10 + i, method: "tools/list" })); await sleep(450); }
