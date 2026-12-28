@@ -665,3 +665,37 @@ describe("saved tokens and a changed password", () => {
         assert.ok(auth.validateToken(`Bearer ${s.access_token}`));
     }));
 });
+
+describe("many open sign-in pages", () => {
+    it("don't block a new sign-in: the oldest unapproved one is dropped", async () => {
+        const { app, validateToken } = setup();
+        const client = await registerClient(app);
+        const { verifier, challenge } = generatePKCE();
+
+        // Approved but not redeemed yet: must survive the flood.
+        const approved = await getAuthorizePage(app, client.client_id, challenge);
+        assert.equal((await submitPassword(app, approved.fields.code, approved.fields.csrf, "test-password")).status, 302);
+        const oldest = await getAuthorizePage(app, client.client_id, challenge);
+        for (let i = 0; i < 100; i++) await getAuthorizePage(app, client.client_id, challenge);
+
+        const mine = await getAuthorizePage(app, client.client_id, challenge);
+        assert.equal(mine.resp.status, 200);
+        assert.equal((await submitPassword(app, mine.fields.code, mine.fields.csrf, "test-password")).status, 302);
+        assert.equal((await submitPassword(app, oldest.fields.code, oldest.fields.csrf, "test-password")).status, 400);
+
+        const resp = await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                grant_type: "authorization_code",
+                code: approved.fields.code,
+                client_id: client.client_id,
+                code_verifier: verifier,
+                redirect_uri: "https://app.example.com/callback",
+            }).toString(),
+        });
+        assert.equal(resp.status, 200);
+        const { access_token } = (await resp.json()) as { access_token: string };
+        assert.ok(validateToken(`Bearer ${access_token}`));
+    });
+});
