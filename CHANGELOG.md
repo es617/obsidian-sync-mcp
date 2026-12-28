@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.2
 
 ### Security
 - **Unauthenticated requests can no longer exhaust the server's memory with large bodies** (GHSA-fj8h-6r5f-7p47). Thanks @Squixx.
