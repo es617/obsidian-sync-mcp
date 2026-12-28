@@ -1,9 +1,11 @@
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
-import { makeDeepLink } from "./deeplink.js";
+import type { NoteLink } from "./deeplink.js";
+import { FRONTMATTER } from "./parse.js";
 import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
-import { allowedActions, checkWrite, describeFolders, describeWriteScope, type WriteScope } from "./write-scope.js";
+import { allowedActions, checkWrite, describeWriteScope, type WriteScope } from "./write-scope.js";
+import { refuseWrite } from "./vault-readscope.js";
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
@@ -50,7 +52,7 @@ export const NO_REVISIONS_MESSAGE =
     "expected_revision needs CouchDB mode: this vault has no revisions. Nothing was written.";
 
 /** An edit that can't be applied to the note's current text. */
-class EditRefused extends Error {}
+export class EditRefused extends Error {}
 
 /** Apply one edit_note operation to a note's text; throws EditRefused when it can't be applied. */
 export function applyEdit(existing: string, op: "append" | "prepend" | "replace", newContent: string, oldText?: string): string {
@@ -65,10 +67,13 @@ export function applyEdit(existing: string, op: "append" | "prepend" | "replace"
     }
     if (op === "prepend") {
         // Insert after frontmatter if present
-        const fmMatch = existing.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
+        const fmMatch = existing.match(FRONTMATTER);
         if (fmMatch) {
             const afterFm = fmMatch[0].length;
-            return existing.slice(0, afterFm) + newContent + "\n" + existing.slice(afterFm);
+            const fm = fmMatch[0].endsWith("\n")
+                ? fmMatch[0]
+                : fmMatch[0] + (fmMatch[0].includes("\r\n") ? "\r\n" : "\n");
+            return fm + newContent + "\n" + existing.slice(afterFm);
         }
         return newContent + "\n" + existing;
     }
@@ -82,11 +87,12 @@ export type WriteMode = "upsert" | "create" | "update";
  * refusal to show. Whether it creates or updates depends on the note existing,
  * so the backend decides in the same step as the write.
  */
-function chooseWriteMode(path: string, writeFolders: WriteScope): { mode: WriteMode } | { denied: string } {
+function chooseWriteMode(vault: VaultBackend, path: string, writeFolders: WriteScope): { mode: WriteMode } | { denied: string } {
     const allow = allowedActions(path, writeFolders);
     const canCreate = allow.has("create");
     const canUpdate = allow.has("update");
-    if (!canCreate && !canUpdate) return { denied: checkWrite(path, "create", writeFolders)! };
+    const denied = refuseWrite(vault, path, canCreate || !canUpdate ? "create" : "update", writeFolders);
+    if (denied) return { denied };
     return { mode: canCreate && canUpdate ? "upsert" : canCreate ? "create" : "update" };
 }
 
@@ -107,11 +113,11 @@ export async function writeNoteChecked(
 ): Promise<string | null> {
     let mode: WriteMode;
     if (createOnly) {
-        const denied = checkWrite(path, "create", writeFolders);
+        const denied = refuseWrite(vault, path, "create", writeFolders);
         if (denied) return denied;
         mode = "create";
     } else {
-        const choice = chooseWriteMode(path, writeFolders);
+        const choice = chooseWriteMode(vault, path, writeFolders);
         if ("denied" in choice) return choice.denied;
         mode = choice.mode;
     }
@@ -148,9 +154,10 @@ export interface Refused {
  * applied to the text it was read with and written only if the note is still
  * at that revision (or at `expectedRevision`); when another writer got in
  * between, `apply` runs again on the new text, so it must have no side
- * effects. In local mode the note is read, changed and written back, never
- * recreating a note deleted in between. `apply` throws EditRefused to refuse
- * with its message; any other throw propagates. Updates the search index.
+ * effects. In local mode the note is read, changed and written back under
+ * its lock (LocalVault.editNote), never recreating a note deleted in
+ * between. `apply` throws EditRefused to refuse with its message; any other
+ * throw propagates. Updates the search index.
  */
 export async function editNoteChecked(
     vault: VaultBackend,
@@ -160,7 +167,7 @@ export async function editNoteChecked(
     apply: (content: string) => string,
     expectedRevision?: string,
 ): Promise<Refused | { content: string; revision?: string }> {
-    const denied = checkWrite(path, "update", writeFolders);
+    const denied = refuseWrite(vault, path, "update", writeFolders);
     if (denied) return { refused: denied };
     if (vault.updateNote) {
         try {
@@ -179,31 +186,22 @@ export async function editNoteChecked(
         }
     }
     if (expectedRevision !== undefined) return { refused: NO_REVISIONS_MESSAGE };
-    const existing = await vault.readNote(path);
-    if (existing === null) return { refused: `Note not found: ${path}` };
-    let content: string;
+    let content: string | false;
     try {
-        content = apply(existing);
+        content = await vault.editNote!(path, apply);
     } catch (err) {
         if (err instanceof EditRefused) return { refused: err.message };
-        throw err;
-    }
-    let ok: boolean;
-    try {
-        // "update": a note deleted since it was read isn't recreated.
-        ok = await vault.writeNote(path, content, { mode: "update" });
-    } catch (err) {
         if (err instanceof NoteNotFoundError) return { refused: `Note not found: ${path}` };
         throw err;
     }
-    if (!ok) return { refused: `Failed to edit note: ${path}` };
+    if (content === false) return { refused: `Failed to edit note: ${path}` };
     searchIndex.update(path, content, Date.now());
     return { content };
 }
 
 /** delete_note's write path, shared with plugins. Returns null when deleted, else the answer to give. */
 export async function deleteNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, path: string): Promise<string | null> {
-    const denied = checkWrite(path, "delete", writeFolders);
+    const denied = refuseWrite(vault, path, "delete", writeFolders);
     if (denied) return denied;
     // The sync layer reports success even when nothing existed at the
     // path, so "Deleted" would claim a cleanup that never happened.
@@ -218,7 +216,7 @@ export async function deleteNoteChecked(vault: VaultBackend, searchIndex: Search
 /** move_note's write path, shared with plugins. Returns null when moved, else the answer to give. */
 export async function moveNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, from: string, to: string): Promise<string | null> {
     // A move deletes at the source and creates at the destination.
-    const denied = checkWrite(from, "delete", writeFolders) ?? checkWrite(to, "create", writeFolders);
+    const denied = refuseWrite(vault, from, "delete", writeFolders) ?? refuseWrite(vault, to, "create", writeFolders);
     if (denied) return denied;
     const content = await vault.readNote(from);
     let ok: boolean;
@@ -264,15 +262,13 @@ export function registerTools(
     server: FastMCP,
     vault: VaultBackend,
     searchIndex: SearchIndex,
-    vaultName: string,
+    noteLink: NoteLink,
     readOnly = false,
     writeFolders: WriteScope = null,
     syncBeforeSearch?: SyncBeforeSearch,
 ) {
     if (readOnly) {
         console.log(`READ_ONLY mode: write tools disabled (${WRITE_TOOLS.join(", ")}).`);
-    } else if (writeFolders) {
-        console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
     }
     const writeScopeNote = describeWriteScope(writeFolders);
     const _addTool = server.addTool.bind(server);
@@ -302,7 +298,7 @@ export function registerTools(
             if (content === null) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
+            const deepLink = noteLink(path);
             const revisionLine = revised ? `\nRevision: ${revised.revision}` : "";
             return `[Open in Obsidian](${deepLink})${revisionLine}\n\n---\n\n${content}`;
         },
@@ -320,13 +316,13 @@ export function registerTools(
         execute: async ({ path, content, expected_revision }) => {
             if (expected_revision !== undefined) {
                 // A revision names an existing note, so this is an update.
-                const denied = checkWrite(path, "update", writeFolders);
+                const denied = refuseWrite(vault, path, "update", writeFolders);
                 if (denied) return denied;
                 if (!vault.updateNote) return NO_REVISIONS_MESSAGE;
                 try {
                     const { revision } = await vault.updateNote(path, () => content, { expectedRevision: expected_revision });
                     searchIndex.update(path, content, Date.now());
-                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${noteLink(path)})`;
                 } catch (err) {
                     if (err instanceof RevisionMismatchError) return describeMismatch(err);
                     if (err instanceof NoteNotFoundError) return `Note not found: ${path}`;
@@ -335,7 +331,7 @@ export function registerTools(
             }
             const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
             if (refused !== null) return refused;
-            return `Note saved: ${path}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return `Note saved: ${path}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -421,7 +417,7 @@ export function registerTools(
                 index,
             });
             const lines = capped.map((n) => {
-                const deepLink = makeDeepLink(vaultName, n.path);
+                const deepLink = noteLink(n.path);
                 const date = n.mtime ? new Date(n.mtime).toISOString().slice(0, 16) : "";
                 return `- ${date} [${n.path}](${deepLink})`;
             });
@@ -490,7 +486,7 @@ export function registerTools(
             };
             const { hits, total } = searchIndex.search({ terms: cleanTerms, folder, tag, modifiedAfter, limit: cap });
             const query = describeQuery(cleanTerms);
-            return `${describeSync(status)}\n${describeHits(hits, total, query, (p) => makeDeepLink(vaultName, p))}`;
+            return `${describeSync(status)}\n${describeHits(hits, total, query, noteLink)}`;
         },
     });
 
@@ -566,7 +562,7 @@ export function registerTools(
             const result = await editNoteChecked(vault, searchIndex, writeFolders, path, (existing) => applyEdit(existing, op, newContent, old_text), expected_revision);
             if ("refused" in result) return result.refused;
             const revisionLine = result.revision ? `\nRevision: ${result.revision}` : "";
-            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -592,7 +588,7 @@ export function registerTools(
         execute: async ({ from, to }) => {
             const refused = await moveNoteChecked(vault, searchIndex, writeFolders, from, to);
             if (refused !== null) return refused;
-            return `Moved: ${from} → ${to}\n[Open in Obsidian](${makeDeepLink(vaultName, to)})`;
+            return `Moved: ${from} → ${to}\n[Open in Obsidian](${noteLink(to)})`;
         },
     });
 
@@ -608,7 +604,7 @@ export function registerTools(
             if (!meta) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
+            const deepLink = noteLink(path);
             const lines = [
                 `**${path}**`,
                 `Size: ${meta.size} bytes`,

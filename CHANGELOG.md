@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.16.1
+
+### Fixes
+- **Note links are clickable in Claude's apps again** when `BASE_URL` is a public https URL, through a small `/open` page (`NOTE_LINKS`, #96). Thanks @jgornick.
+- `edit_note` prepend no longer lands above empty frontmatter or a frontmatter-only note without a trailing newline. Thanks @tradmangh.
+- Docker base image update.
+
+## 0.16.0
+
+### Features
+- **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist. Thanks @jeremymelpitz (#91).
+- **Save and embed attachments in one call.** `write_attachment` and `create_attachment_upload` accept `embed_in_note` (and optional `caption`) to append `![[path]]` to a note. Thanks @tradmangh.
+
+### Changed
+- `WRITE_FOLDERS` accepts `none` (e.g. `/,Archive:none`) and matches case and accent variants of folder names more reliably.
+
+### Fixes
+- **Concurrent edits of one note in local mode no longer lose updates**, and notes are written atomically, so readers never see a half-written file.
+- Dependency updates, including axios for GHSA-6746-99mh-37fc.
+
 ## 0.15.3
 
 ### Security

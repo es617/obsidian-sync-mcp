@@ -645,6 +645,98 @@ for (const idx of [1, 7, 8]) {
     await writePermissionChecks(label, `smoke_m${idx}`, d);
 }
 
+// --- READ_FOLDERS -----------------------------------------------------------
+// Hidden notes and attachments against real CouchDB: at startup, live, through
+// other spellings, and when a folder is hidden or shown again between runs.
+async function readScopeChecks(label: string, db: string, d: Device) {
+    const dataDir = mkdtempSync(join(tmpdir(), "smoke-read-"));
+    const start = (read?: string) => startServer(serverEnv({ ...d, db }, { DATA_DIR: dataDir, ATTACHMENTS_ENABLED: "true", ...(read ? { READ_FOLDERS: read } : {}) }));
+    const keep = (s: Server) => stopServer({ ...s, dataDir: "/nonexistent-keep" });
+    const dev = await openDevice(db, d);
+    /** Everything the listing and search tools say about the vault. */
+    const overview = async (c: Client) => [
+        await call(c, "list_notes", { limit: 1000 }), await call(c, "list_folders"), await call(c, "list_tags"), await call(c, "list_attachments"),
+        await call(c, "search_notes", { terms: ["persimmon"] }), await call(c, "get_note_metadata", { path: "Projects/Plan.md" }),
+    ].join("\n");
+    try {
+        await devicePut(dev, "Vaulted/hush.md", "---\ntags: [hushtag]\n---\nthe persimmon plan, see [[Projects/Plan]]\n");
+        // Not hidden yet: the persisted index now knows the note.
+        const open = await start();
+        try {
+            const c = await connect(open);
+            assert.match(await overview(c), /Vaulted\/hush\.md/);
+            await call(c, "write_attachment", { path: "Vaulted/hush.png", content_base64: "AQID" });
+            await c.close();
+        } finally { await keep(open); }
+
+        const s = await start("/,Vaulted:none");
+        const c = await connect(s);
+        try {
+            await check(`${label}: a folder hidden after it was indexed is gone from every overview`, async () => {
+                const all = await overview(c);
+                assert.match(all, /Projects\/Plan\.md/);
+                assert.doesNotMatch(all, /hush|vaulted/i);
+            });
+            await check(`${label}: hidden notes and attachments answer like missing ones, in any case`, async () => {
+                for (const dir of ["Vaulted", "vaulted", "VAULTED"]) {
+                    for (const tool of ["read_note", "get_note_metadata"]) {
+                        const [there, missing] = [await tryCall(c, tool, { path: `${dir}/hush.md` }), await tryCall(c, tool, { path: `${dir}/nope.md` })];
+                        assert.match(there, /not found/);
+                        assert.equal(there.replace("hush", "nope"), missing);
+                    }
+                    assert.match(await tryCall(c, "get_attachment_metadata", { path: `${dir}/hush.png` }), /not found/);
+                }
+            });
+            await check(`${label}: writes to a hidden folder are refused without looking`, async () => {
+                for (const [tool, args] of [
+                    ["write_note", { path: "PATH.md", content: "x" }], ["edit_note", { path: "PATH.md", content: "x" }], ["delete_note", { path: "PATH.md" }],
+                    ["move_note", { from: "PATH.md", to: "Agent/out.md" }], ["move_note", { from: "Projects/Plan.md", to: "PATH.md" }],
+                    ["create_attachment_upload", { path: "PATH.png" }], ["delete_attachment", { path: "PATH.png" }],
+                ] as const) {
+                    const run = (name: string) => tryCall(c, tool, JSON.parse(JSON.stringify(args).replace("PATH", `Vaulted/${name}`)));
+                    const there = await run("hush");
+                    assert.match(there, DENIED, tool);
+                    assert.equal(there.replaceAll("hush", "nope"), await run("nope"), tool);
+                }
+                assert.match((await deviceRead(dev, "Vaulted/hush.md"))!, /persimmon/);
+                assert.equal(await deviceRead(dev, "Vaulted/nope.md"), null);
+            });
+            await check(`${label}: a hidden note synced while running stays hidden`, async () => {
+                await devicePut(dev, "Vaulted/hush-live.md", "live persimmon");
+                await devicePut(dev, "Live/shown.md", "a marker");
+                await eventually(async () => /Live\/shown\.md/.test(await call(c, "list_notes", { limit: 1000 })), "the visible note");
+                assert.doesNotMatch(await overview(c), /hush/i);
+            });
+        } finally { await c.close().catch(() => {}); await keep(s); }
+
+        await check(`${label}: an allowlist hides the rest; lifting it brings everything back`, async () => {
+            const only = await start("Nowhere");
+            try {
+                const c1 = await connect(only);
+                assert.match(await call(c1, "list_notes", {}), /Vault is empty/);
+                await c1.close();
+            } finally { await keep(only); }
+            const again = await start();
+            try {
+                const c2 = await connect(again);
+                assert.match(await call(c2, "search_notes", { terms: ["persimmon"] }), /Vaulted\/hush-live\.md/);
+                await c2.close();
+            } finally { await keep(again); }
+        });
+    } finally {
+        clearHandlers();
+        for (const p of ["Vaulted/hush.md", "Vaulted/hush-live.md", "Live/shown.md"]) await dev.delete(p as any).catch(() => {});
+        await closeDevice(dev);
+        rmSync(dataDir, { recursive: true, force: true });
+    }
+}
+
+console.log("\n=== READ_FOLDERS ===");
+for (const idx of [1, 7, 8]) {
+    const { label, d } = MATRIX[idx];
+    await readScopeChecks(label, `smoke_m${idx}`, d);
+}
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
     for (const f of failures) console.log(` - ${f.split("\n")[0]}`);

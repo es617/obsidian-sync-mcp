@@ -116,6 +116,8 @@ interface VaultBackend {
 
 ### LocalVault (`src/vault-local.ts`)
 - `safePath()` resolves symlinks and blocks traversal
+- Per-note `KeyedLock` keyed by the folded real path: `editNote()` reads and writes under it, and writes, deletes and moves take it too
+- Writes go to a hidden `.<random>.obsidian-mcp.tmp` file in the same folder, renamed into place (or linked, for a create)
 - `listNotesWithMtime()` uses glob + stat in parallel
 - Filters `.obsidian/` directory
 
@@ -125,6 +127,16 @@ interface VaultBackend {
 - `catchUp()` uses PouchDB `_changes` API directly (same selector as live watcher)
 - `watchChanges()` uses `beginWatch` for live `_changes` feed
 - Shared `docToChange()` and `mdFilter()` helpers for both catch-up and live watch
+
+### Folder scopes (`src/read-scope.ts`, `src/vault-readscope.ts`, `src/write-scope.ts`)
+`READ_FOLDERS` is enforced where paths enter, so tools don't check it themselves:
+- `readScopedVault()` wraps the backend: hidden paths read as absent, and writes to them throw
+- `SearchIndex` drops hidden paths in `loadFromDisk()`, `update()` and `updateAttachment()`, so everything computed from the index covers visible files only
+- `Vault` gets the same predicate (`isReadable`) and skips hidden files in the change feeds before `getByMeta` loads their chunks
+- `refuseWrite()` is what write tools and plugins ask: `checkWrite` for `WRITE_FOLDERS`, then the vault's `isReadable`, before looking whether the file exists. The two variables are checked separately, so a write needs both to allow it
+- `showsFolder()` lets a listing of a folder with nothing visible in it answer without touching the folder
+
+A new tool that goes through the vault and the index is covered; `read-scope-leak.test.ts` fails until it has calls there.
 
 ## Authentication (`src/auth.ts`)
 
