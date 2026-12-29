@@ -1,14 +1,17 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { createHash, randomBytes } from "crypto";
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
 
 function setup(password = "test-password") {
     const app = new Hono();
     const baseUrl = "https://example.com";
     const auth = mountPasswordAuth(app, baseUrl, password);
-    return { app, baseUrl, validateToken: auth.validateToken };
+    return { app, baseUrl, validateToken: auth.validateToken, issuedToken: auth.issuedToken };
 }
 
 function generatePKCE() {
@@ -99,6 +102,16 @@ describe("OAuth Discovery", () => {
         const body = (await resp.json()) as any;
         assert.equal(body.resource, baseUrl);
         assert.deepEqual(body.authorization_servers, [baseUrl]);
+    });
+
+    it("serves metadata for the MCP endpoint, naming the endpoint as the resource", async () => {
+        const { app, baseUrl } = setup();
+        const resp = await app.request("/.well-known/oauth-protected-resource/mcp");
+        assert.equal(resp.status, 200);
+        const body = (await resp.json()) as any;
+        assert.equal(body.resource, `${baseUrl}/mcp`);
+        assert.deepEqual(body.authorization_servers, [baseUrl]);
+        assert.deepEqual(body.scopes_supported, ["mcp"]);
     });
 
     it("serves authorization server metadata with S256", async () => {
@@ -543,6 +556,31 @@ describe("validateToken", () => {
     });
 });
 
+describe("issuedToken", () => {
+    it("recognizes access tokens this server issued, also once expired", async () => {
+        const { app, validateToken, issuedToken } = setup();
+        const tokens = await completeOAuthFlow(app, "test-password");
+        const header = `Bearer ${tokens.access_token}`;
+        assert.ok(issuedToken(header));
+
+        const realNow = Date.now();
+        mock.method(Date, "now", () => realNow + 2 * 3600 * 1000);
+        try {
+            assert.equal(validateToken(header), false, "expired");
+            assert.ok(issuedToken(header), "still recognized while its refresh token lives");
+        } finally {
+            mock.restoreAll();
+        }
+    });
+
+    it("rejects tokens it never issued", () => {
+        const { issuedToken } = setup();
+        assert.equal(issuedToken(`Bearer ${"ab".repeat(32)}`), false);
+        assert.equal(issuedToken("Bearer hunter2"), false);
+        assert.equal(issuedToken(undefined), false);
+    });
+});
+
 describe("safeEqual", () => {
     it("matches identical strings", () => {
         assert.equal(safeEqual("Bearer abc", "Bearer abc"), true);
@@ -557,5 +595,131 @@ describe("safeEqual", () => {
     it("does not throw when byte lengths differ but string lengths match", () => {
         // "é" is one UTF-16 unit but two UTF-8 bytes: the case that made timingSafeEqual throw.
         assert.equal(safeEqual("Bearer abcé", "Bearer abcd"), false);
+    });
+});
+
+describe("saved tokens and a changed password", () => {
+    /** Sign in with `password` and return the tokens, saved to `path`. */
+    async function signIn(path: string, password: string) {
+        const app = new Hono();
+        mountPasswordAuth(app, "https://example.com", password, path);
+        const client = await registerClient(app);
+        const { verifier, challenge } = generatePKCE();
+        const { fields } = await getAuthorizePage(app, client.client_id, challenge);
+        await submitPassword(app, fields.code, fields.csrf, password);
+        const resp = await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                grant_type: "authorization_code",
+                code: fields.code,
+                client_id: client.client_id,
+                code_verifier: verifier,
+                redirect_uri: "https://app.example.com/callback",
+            }).toString(),
+        });
+        return { client, challenge, ...((await resp.json()) as { access_token: string; refresh_token: string }) };
+    }
+    /** A restart: load `path` with `password`. */
+    async function restart(path: string, password: string) {
+        const app = new Hono();
+        const auth = mountPasswordAuth(app, "https://example.com", password, path);
+        await auth.loadTokens();
+        const refresh = async (token: string) => (await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: token }).toString(),
+        })).status;
+        return { app, auth, refresh };
+    }
+    async function withFile(run: (path: string) => Promise<void>) {
+        const dir = await mkdtemp(join(tmpdir(), "auth-"));
+        try { await run(join(dir, "auth-tokens.json")); } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+
+    it("keeps the tokens when the password is the same", () => withFile(async (path) => {
+        const s = await signIn(path, "old");
+        const { auth, refresh } = await restart(path, "old");
+        assert.ok(auth.validateToken(`Bearer ${s.access_token}`));
+        assert.equal(await refresh(s.refresh_token), 200);
+    }));
+
+    it("drops them for good when it changed, but keeps the client registration", () => withFile(async (path) => {
+        const s = await signIn(path, "old");
+        const changed = await restart(path, "new");
+        assert.ok(!changed.auth.validateToken(`Bearer ${s.access_token}`));
+        assert.equal(await changed.refresh(s.refresh_token), 400);
+        assert.equal((await getAuthorizePage(changed.app, s.client.client_id, s.challenge)).resp.status, 200);
+        const back = await restart(path, "old");
+        assert.ok(!back.auth.validateToken(`Bearer ${s.access_token}`));
+    }));
+
+    it("keeps tokens from a file saved before the check existed, and never saves the password", () => withFile(async (path) => {
+        const s = await signIn(path, "a-long-password");
+        const raw = await readFile(path, "utf-8");
+        assert.ok(!raw.includes("a-long-password"));
+        const { passwordCheck, ...older } = JSON.parse(raw);
+        assert.match(passwordCheck, /^[0-9a-f]{32}:[0-9a-f]{64}$/);
+        await writeFile(path, JSON.stringify(older));
+        const { auth } = await restart(path, "a-long-password");
+        assert.ok(auth.validateToken(`Bearer ${s.access_token}`));
+    }));
+});
+
+describe("many open sign-in pages", () => {
+    it("don't block a new sign-in: the oldest unapproved one is dropped", async () => {
+        const { app, validateToken } = setup();
+        const client = await registerClient(app);
+        const { verifier, challenge } = generatePKCE();
+
+        // Approved but not redeemed yet: must survive the flood.
+        const approved = await getAuthorizePage(app, client.client_id, challenge);
+        assert.equal((await submitPassword(app, approved.fields.code, approved.fields.csrf, "test-password")).status, 302);
+        const oldest = await getAuthorizePage(app, client.client_id, challenge);
+        for (let i = 0; i < 100; i++) await getAuthorizePage(app, client.client_id, challenge);
+
+        const mine = await getAuthorizePage(app, client.client_id, challenge);
+        assert.equal(mine.resp.status, 200);
+        assert.equal((await submitPassword(app, mine.fields.code, mine.fields.csrf, "test-password")).status, 302);
+        assert.equal((await submitPassword(app, oldest.fields.code, oldest.fields.csrf, "test-password")).status, 400);
+
+        const resp = await app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                grant_type: "authorization_code",
+                code: approved.fields.code,
+                client_id: client.client_id,
+                code_verifier: verifier,
+                redirect_uri: "https://app.example.com/callback",
+            }).toString(),
+        });
+        assert.equal(resp.status, 200);
+        const { access_token } = (await resp.json()) as { access_token: string };
+        assert.ok(validateToken(`Bearer ${access_token}`));
+    });
+});
+
+describe("OAuth request bodies", () => {
+    const big = JSON.stringify({ client_name: "x".repeat(100_000), redirect_uris: ["https://app.example.com/callback"] });
+    const headers = { "Content-Type": "application/json" };
+
+    it("over the limit get 413 on every endpoint, with or without a Content-Length", async () => {
+        const { app } = setup();
+        for (const path of ["/oauth/register", "/oauth/approve", "/oauth/token"]) {
+            const declared = await app.request(path, { method: "POST", headers: { ...headers, "Content-Length": String(big.length) }, body: big });
+            assert.equal(declared.status, 413, path);
+            assert.equal(declared.headers.get("connection"), "close", path);
+            const streamed = await app.request(path, { method: "POST", headers, body: new Blob([big]).stream(), duplex: "half" } as RequestInit);
+            assert.equal(streamed.status, 413, `${path} streamed`);
+        }
+    });
+    it("stop being read at the limit", async () => {
+        const { app } = setup();
+        let sent = 0;
+        const endless = new ReadableStream({ pull(ctrl) { sent += 16384; ctrl.enqueue(new Uint8Array(16384)); } });
+        const resp = await app.request("/oauth/register", { method: "POST", headers, body: endless, duplex: "half" } as RequestInit);
+        assert.equal(resp.status, 413);
+        assert.ok(sent < 256 * 1024, `read ${sent} bytes`);
     });
 });

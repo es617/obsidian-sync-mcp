@@ -58,6 +58,15 @@ describe("validateNotePath", () => {
     it("rejects backslash dot-segments (Windows hidden dirs)", () => {
         assert.throws(() => validateNotePath("sub\\.obsidian\\evil.md"), /Invalid note path/);
     });
+
+    it("rejects backslashes instead of reading them as separators", () => {
+        // On macOS and Linux a backslash is part of the name, so MCP\x.md is a
+        // root-level file, not a note in MCP/ (and Obsidian can't create it).
+        for (const p of ["MCP\\x.md", "a\\b\\c.md", "\\x.md", "x\\.md", "Raw/sub\\a.md"]) {
+            assert.throws(() => validateNotePath(p), /use '\/' to separate folders/, p);
+        }
+        assert.equal(isValidNotePath("MCP\\x.md"), false);
+    });
 });
 
 describe("isValidNotePath", () => {

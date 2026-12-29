@@ -20,8 +20,9 @@ import { makeDeepLink } from "./deeplink.js";
 import { validateNotePath } from "./note-path.js";
 import type { SearchIndex } from "./search.js";
 import type { SyncBeforeSearch } from "./tools.js";
-import type { VaultBackend } from "./vault-backend.js";
-import { isPathWritable } from "./write-scope.js";
+import { NoteExistsError, type VaultBackend } from "./vault-backend.js";
+import { refuseWrite } from "./vault-readscope.js";
+import type { WriteAction, WriteScope } from "./write-scope.js";
 
 export const SESSION_COOKIE = "obsidian_web_session";
 const SESSION_TTL_MS = (parseInt(process.env.WEB_SESSION_DAYS ?? "30") || 30) * 24 * 3600 * 1000;
@@ -43,7 +44,7 @@ export interface WebOptions {
      */
     webHostname?: string;
     readOnly: boolean;
-    writeFolders: string[] | null;
+    writeFolders: WriteScope;
     syncBeforeSearch?: SyncBeforeSearch;
     /** Override for tests. */
     now?: () => number;
@@ -177,7 +178,8 @@ export function mountWebUI(app: Hono, opts: WebOptions): void {
         return verifySession(password, readCookie(c.req.header("cookie"), SESSION_COOKIE), now());
     };
 
-    const canWrite = (path: string) => !readOnly && isPathWritable(path, writeFolders);
+    const canAction = (path: string, action: WriteAction) => !readOnly && refuseWrite(vault, path, action, writeFolders) === null;
+    const canWrite = (path: string) => canAction(path, "update");
 
     /** Same-origin check for state-changing requests (defense in depth next to SameSite=Strict). */
     const sameOrigin = (c: Context) => {
@@ -301,7 +303,7 @@ export function mountWebUI(app: Hono, opts: WebOptions): void {
         c.json({
             vaultName,
             readOnly,
-            writeFolders,
+            writeFolders: writeFolders ? writeFolders.map((r) => ({ folder: r.folder, allow: [...r.allow] })) : null,
             index: { state: searchIndex.state, notes: searchIndex.size },
         }),
     );
@@ -348,11 +350,28 @@ export function mountWebUI(app: Hono, opts: WebOptions): void {
         if (err) return c.json({ error: err }, 400);
         if (typeof content !== "string") return c.json({ error: "content must be a string" }, 400);
         if (Buffer.byteLength(content) > MAX_NOTE_BYTES) return c.json({ error: "note too large" }, 413);
-        if (!canWrite(path!)) return c.json({ error: "write access denied for this path" }, 403);
-
+        if (body.create) {
+            if (!canAction(path!, "create")) return c.json({ error: "write access denied for this path" }, 403);
+            try {
+                const ok = await vault.writeNote(path!, content, { mode: "create" });
+                if (!ok) return c.json({ error: "write failed" }, 500);
+            } catch (writeErr) {
+                if (writeErr instanceof NoteExistsError) return c.json({ error: "a note with that name already exists" }, 409);
+                throw writeErr;
+            }
+            const meta = await vault.getMetadata(path!);
+            const mtime = meta?.mtime ?? now();
+            searchIndex.update(path!, content, mtime);
+            return c.json({ ok: true, path, mtime });
+        }
+        if (!canAction(path!, "update") && !canAction(path!, "create")) {
+            return c.json({ error: "write access denied for this path" }, 403);
+        }
         const current = await vault.getMetadata(path!);
-        if (body.create && current) return c.json({ error: "a note with that name already exists" }, 409);
-        if (!body.create && typeof body.expectedMtime === "number" && current && current.mtime !== body.expectedMtime) {
+        if (!canAction(path!, current ? "update" : "create")) {
+            return c.json({ error: "write access denied for this path" }, 403);
+        }
+        if (typeof body.expectedMtime === "number" && current && current.mtime !== body.expectedMtime) {
             const latest = await vault.readNote(path!);
             return c.json({ error: "conflict", mtime: current.mtime, content: latest }, 409);
         }
@@ -368,7 +387,7 @@ export function mountWebUI(app: Hono, opts: WebOptions): void {
         const path = c.req.query("path");
         const err = badPath(path);
         if (err) return c.json({ error: err }, 400);
-        if (!canWrite(path!)) return c.json({ error: "write access denied for this path" }, 403);
+        if (!canAction(path!, "delete")) return c.json({ error: "write access denied for this path" }, 403);
         const ok = await vault.deleteNote(path!);
         if (!ok) return c.json({ error: "not found" }, 404);
         searchIndex.remove(path!);
@@ -384,9 +403,15 @@ export function mountWebUI(app: Hono, opts: WebOptions): void {
         }
         const err = badPath(body.from) ?? badPath(body.to);
         if (err) return c.json({ error: err }, 400);
-        if (!canWrite(body.from!) || !canWrite(body.to!)) return c.json({ error: "write access denied for this path" }, 403);
+        if (!canAction(body.from!, "delete") || !canAction(body.to!, "create")) return c.json({ error: "write access denied for this path" }, 403);
         if (await vault.getMetadata(body.to!)) return c.json({ error: "a note with that name already exists" }, 409);
-        const ok = await vault.moveNote(body.from!, body.to!);
+        let ok: boolean;
+        try {
+            ok = await vault.moveNote(body.from!, body.to!);
+        } catch (moveErr) {
+            if (moveErr instanceof NoteExistsError) return c.json({ error: "a note with that name already exists" }, 409);
+            throw moveErr;
+        }
         if (!ok) return c.json({ error: "move failed" }, 500);
         searchIndex.remove(body.from!);
         const content = await vault.readNote(body.to!);

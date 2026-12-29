@@ -1,5 +1,159 @@
 # Changelog
 
+## 0.16.2
+
+### Security
+- **Unauthenticated requests can no longer exhaust the server's memory with large bodies** (GHSA-fj8h-6r5f-7p47). Thanks @Squixx.
+- `GET`/`DELETE` on the MCP endpoint and the legacy `POST /messages` now check the token like `POST /mcp`; a known session id was enough before (#97). Thanks @Squixx.
+
+### Changed
+- **Changing `MCP_AUTH_TOKEN` signs everyone out** at the next start (#98), and open sign-in pages can no longer block a new sign-in (#99). Thanks @Squixx.
+- Agents are told how to link to a heading inside a note. Thanks @rsvisu.
+
+## 0.16.1
+
+### Fixes
+- **Note links are clickable in Claude's apps again** when `BASE_URL` is a public https URL, through a small `/open` page (`NOTE_LINKS`, #96). Thanks @jgornick.
+- `edit_note` prepend no longer lands above empty frontmatter or a frontmatter-only note without a trailing newline. Thanks @tradmangh.
+- Docker base image update.
+
+## 0.16.0
+
+### Features
+- **Limit which folders agents see.** `READ_FOLDERS=Homelab,Projects` shows only those, `/,Private:none` everything but `Private`. Hidden files answer like files that don't exist. Thanks @jeremymelpitz (#91).
+- **Save and embed attachments in one call.** `write_attachment` and `create_attachment_upload` accept `embed_in_note` (and optional `caption`) to append `![[path]]` to a note. Thanks @tradmangh.
+
+### Changed
+- `WRITE_FOLDERS` accepts `none` (e.g. `/,Archive:none`) and matches case and accent variants of folder names more reliably.
+
+### Fixes
+- **Concurrent edits of one note in local mode no longer lose updates**, and notes are written atomically, so readers never see a half-written file.
+- Dependency updates, including axios for GHSA-6746-99mh-37fc.
+
+## 0.15.3
+
+### Security
+- **Wrong static Bearer tokens are now rate limited and logged** (GHSA-pvcr-c8hh-6qh3). `MCP_AUTH_TOKEN` sent as `Authorization: Bearer` had no lockout, unlike the login page, so a guessable password could be found quickly. It now locks out like the login page, and OAuth clients are unaffected. Use a long random token (`openssl rand -base64 32`) on servers reachable from the internet. Thanks @hugosmoreira.
+
+## 0.15.2
+
+### Fixes
+- **Creating a file no longer replaces one another writer saved a moment earlier (CouchDB mode).** Creates (`overwrite: false`, `create`-mode writes, moves onto a new path) are now refused by CouchDB itself if the path was taken after the check, so this holds against Obsidian and other server instances, not only within one server (#88). Thanks @sall.
+
+## 0.15.1
+
+### Fixes
+- **Memory no longer grows with MCP sessions a client never closes.** Stored responses for stream resumption are capped at 8 MB across all sessions, and broken half-open sessions are cleaned up. Idle sessions can also be closed with `MCP_SESSION_IDLE_TIMEOUT_SECONDS` (off by default). Thanks @Nerodacles.
+- **Idle event streams get a `: keepalive` every 15 s** (`MCP_SSE_KEEPALIVE_SECONDS`, `0` = off), so clients such as Claude Code no longer drop and reopen the `GET /mcp` stream every few minutes (#84).
+- Dependency updates, including `cross-spawn` 7.1.2 for GHSA-ghv9-86vm-4v8m.
+
+## 0.15.0
+
+### Features
+- **Plugins (opt-in).** Add your own tools without forking: `PLUGINS=a,b` loads those files from `DATA_DIR/plugins` (or `PLUGIN_DIR`); unset, nothing loads. Plugin writes get the same `READ_ONLY` and `WRITE_FOLDERS` checks as the built-in tools. A plugin that's missing, broken, slow to load or would break `tools/list` stops startup with a message naming it. A plugin runs with the server's rights, so only load code you trust. Thanks @Nerodacles.
+
+### Performance
+- **Concurrent edits to one note are written together (CouchDB mode).** Queued `edit_note` calls on the same note go out in one write (up to 64), so busy notes shared by many agents get far fewer conflicts and refusals. Thanks @Nerodacles.
+
+### Changed
+- Edits written together report the same `Revision:` and share one retry budget.
+
+### Fixes
+- **A backslash in a path could get around `WRITE_FOLDERS` in local mode** (`MCP\x.md` was saved at the vault root). Paths with a backslash are now refused in every mode; use `/`. Existing files with a backslash in their name are no longer reachable through the server; rename them.
+- **OAuth login in clients that need an exact resource match, such as Google Antigravity (#75).** Thanks @BorkforceOne.
+- A `BASE_URL` ending in `/` broke OAuth URLs (`//oauth/token`); trailing slashes are now removed.
+- An empty `DATA_DIR` or `HOME` now counts as unset, and `docker-compose.yml` keeps the server's data in a volume.
+
+## 0.14.0
+
+### Features
+- **Concurrent edits no longer get lost (CouchDB mode, #2).** `edit_note` writes only if the note hasn't changed since it read it; otherwise it re-reads and re-applies the edit, with bounded retries. This holds across several server instances on one database. An edit that can't get through is refused, never silently dropped. `write_note` overwrites use the same check, so they no longer leave hidden conflict revisions. Creating a note, `delete_note` and `move_note` are not checked yet. Thanks @Nerodacles.
+- `write_note` and `edit_note` take an optional `expected_revision`: the write only happens if the note is still at that revision.
+
+### Changed
+- `read_note`, `get_note_metadata` and write answers now include a `Revision: <rev>` line (CouchDB mode). Clients that parse these answers must accept it.
+- A `write_note` on a note that keeps changing during the whole retry budget is now refused instead of overwriting.
+
+## 0.13.0
+
+### Features
+- **Per-folder write permissions in `WRITE_FOLDERS` (#65).** Limit a folder to `create`, `update` and/or `delete`, e.g. `WRITE_FOLDERS=MCP,Raw:create,Notes:create+update`. `Raw:create` makes a write-once inbox: agents can add notes and attachments but not change, move or delete them. A folder without permissions keeps full access, the most specific folder wins, and `/` is the vault root. Case variants (`raw/` vs `Raw/`) can't be used to get around a rule. Requested by @travislrogers.
+
+### Breaking changes
+- `WRITE_FOLDERS` now refuses to start on an unknown permission, a duplicate folder (including case variants) or a folder that can never match.
+- `/` in `WRITE_FOLDERS` used to be ignored and now means the vault root, so `MCP,/` makes the whole vault writable.
+- `move_note` no longer replaces an existing note at the destination.
+- Local mode with `WRITE_FOLDERS` set: notes reached through a symlink can be read but not written, deleted or moved.
+- Local mode: moves no longer use `rename()`. If the source can't be removed, the move is undone.
+
+### Fixes
+- MCP responses declare `charset=utf-8` again, so clients like Python's `urllib` show Cyrillic and CJK text correctly (#16).
+- Frontmatter is parsed as YAML, like Obsidian: quoted values, comments and all `tags` list forms work. Invalid YAML is ignored and the reason shows in `get_note_metadata`. A backslash inside double quotes is now an escape, so write Windows paths in single quotes. Thanks @Nerodacles.
+- Note bodies are parsed as Markdown: links and tags inside code are no longer indexed, and table links (`[[note\|label]]`), escaped `\#tags` and callouts read as in Obsidian.
+- `edit_note` could recreate a note that was deleted between its read and its write.
+
+### Performance
+- Restarts only re-parse new and changed notes (10,000 unchanged notes: ~40 ms instead of several seconds). The first start after upgrading parses everything once.
+
+### Dependencies
+- Add `yaml` and `markdown-it`.
+
+## 0.12.1
+
+### Fixes
+- Obfuscation auto-detection could turn off a correct `COUCHDB_OBFUSCATE_PROPERTIES=true` on vaults using LiveSync's hidden-file sync, so every note read failed until a restart (#62). Those documents are now ignored when detecting, and the check samples up to 100 notes. Thanks @goichiro-y.
+
+## 0.12.0
+
+This release fixes vaults created with Self-hosted LiveSync 1.0.49+ failing to open (#58). Those vaults use Unicode NFC path identity, which the previous livesync-commonlib did not support. The library moves from 0.1.34 to 0.5.0, the server detects each vault's path identity at startup, and a new `COUCHDB_PATH_NORMALIZATION` setting covers brand-new empty databases. Existing vaults behave as before.
+
+### Features
+- `COUCHDB_PATH_NORMALIZATION` (`auto`, `nfc`, `legacy`; default `auto`). `auto` follows an existing database and uses NFC for a brand-new empty one, matching what LiveSync 1.0.49+ creates, with a startup warning naming the override. The server declares the choice in the empty database at startup, so a LiveSync device with the other identity is refused by LiveSync with its usual rebuild/fetch message rather than syncing into a mismatched vault. Set `legacy` before first starting the server if your LiveSync devices use legacy identity. An explicit value that contradicts a populated database fails startup with guidance instead of the library's generic error.
+
+### Fixes
+- **Vaults created with LiveSync 1.0.49+ failed to open (#58)** with `Unknown features are in use: nfc-path-identity-v1`. New LiveSync databases use Unicode NFC path identity by default, which the pinned livesync-commonlib (0.1.34) did not know. The server now reads the database's path identity at startup and opens NFC vaults with the matching setting; legacy vaults are unchanged. On an NFC vault, NFC and NFD spellings of a path (e.g. `Café.md` typed on macOS vs. Linux) resolve to the same note. Reported and tested by @HobbyIngenieur (#59).
+- CouchDB mode: closing a vault connection, including the automatic reopen when `COUCHDB_OBFUSCATE_PROPERTIES` is corrected at startup, left livesync-commonlib's internal changes feed running. On an encrypted vault that stale connection could take over the shared sync-parameters cache, after which every encrypt/decrypt failed with `Failed to fetch synchronisation parameters`. The feed is now stopped explicitly on close.
+
+### Dependencies
+- Bump livesync-commonlib from 0.1.34 to 0.5.0 (adds `@vrtmrz/value-store`; `octagonal-wheels` to 0.1.56).
+
+### CI
+- The CouchDB harness also runs with `TEST_PATH_NORMALIZATION=legacy`, so the general scenarios are covered on both path identities.
+- New `npm run test:smoke`: the built server over MCP against a real CouchDB across vault configurations (not run in CI).
+
+### Upgrade note
+- No action is needed for existing vaults: their path identity is read from the database. Only a server pointed at an empty database behaves differently: at startup it now declares NFC, which LiveSync before 1.0.38 cannot open. Set `COUCHDB_PATH_NORMALIZATION=legacy` in that case.
+
+## 0.11.0
+
+This release adds opt-in support for binary attachments (images, PDFs, audio and video) in both filesystem and CouchDB mode, and fixes several link-parsing and local-mode path issues found while reviewing it. Attachments are off unless `ATTACHMENTS_ENABLED=true`, so existing deployments are unchanged.
+
+### Features
+- **Binary attachments (#21), opt-in with `ATTACHMENTS_ENABLED=true`.** Agents can store images, PDFs, audio and video in the vault and embed them in notes with `![[path]]`. New tools: `create_attachment_upload`, `write_attachment`, `move_attachment`, `delete_attachment`, `get_attachment_metadata`, `list_attachments`. Large files go through a single-use upload URL (`PUT BASE_URL/attachments/upload/<token>`) so the bytes never pass through the model; `write_attachment` takes base64 as a fallback for tiny files (default limit 32 KB, about 13k output tokens). In CouchDB mode files are written through livesync-commonlib as LiveSync binary entries (chunked, encrypted, path-obfuscated), so they sync like files added in Obsidian. `READ_ONLY` and `WRITE_FOLDERS` apply; overwriting needs `overwrite=true`. Limits: `ATTACHMENT_MAX_BYTES`, `ATTACHMENT_INLINE_MAX_BYTES`, `ATTACHMENT_UPLOAD_TTL_SECONDS`, `ATTACHMENT_EXTENSIONS`. Requested by @axsuul, contributed by @hallgeirl (#56).
+- `list_attachments` lists attachments with size, date and how many notes use each, with folder/name/extension filters, sorting by name, date or size, and `unreferenced=true` to find files no note uses. It is served from the metadata index: attachment paths, sizes and mtimes are learned from the CouchDB change feed without downloading file contents (or, in filesystem mode, from a startup scan and the file watcher) and persisted with the rest of the index.
+
+### Changes
+- Markdown links and embeds that point at attachment files (`![](Attachments/shot.png)`, `[report](<docs/Q1 report.pdf>)`) are now recorded as links, URL-decoded, like `![[shot.png]]` already was. They show up under "Outgoing links" in `get_note_metadata`.
+- Link targets no longer keep a `#heading`, `#^block` or `#page=2` suffix: `[[Note#Heading]]` and `[x](Note.md#Heading)` now count as backlinks to the note, and `![[paper.pdf#page=2]]` / `![](clip.mp4#t=10)` count as uses of the file. `[[#Heading]]` (a heading in the same note) is not recorded as a link.
+- Link parsing is now linear-time. The link patterns could take about a second on a note full of `[` or `[](a`, and parsing is synchronous and runs on every note at startup. A link can no longer span lines. A linked thumbnail (`[![thumb](t.png)](full.png)`) now records both files.
+
+### Fixes
+- Local mode: a write through a dangling symlink in the vault (a link whose target doesn't exist yet) followed the link and created the file outside the vault. Such writes are now refused, for notes and attachments.
+- Local mode: a symlink inside the vault could point a note or attachment operation at a file its name doesn't allow, such as `a.png` → a note or `.obsidian/` file, which the attachment tools could then overwrite or delete. The resolved path now has to pass the same checks as the name, and the attachment tools refuse to write, delete or move a symlink itself.
+- `move_note` in CouchDB mode no longer deletes the note when the source and destination are the same document: the same path, or a case-only rename (`Foo.md` → `foo.md`) on a vault with LiveSync's default case-insensitive file names. A case-only rename now renames the note.
+- Local mode: a case-only `move_note` (`Foo.md` → `foo.md`) on a case-insensitive filesystem reported success but kept the old name. It now renames the file.
+
+### Dependencies
+- Bump `zod` to v4 and refresh the lockfile to clear `npm audit` findings (#53).
+- Bump the pinned `node:22-slim` base image digest (#51, #54, Dependabot).
+
+### CI
+- Bump `docker/login-action` (#55, Dependabot).
+
+### Upgrade note
+- No action is needed. To enable attachments, set `ATTACHMENTS_ENABLED=true` and make sure `BASE_URL` is reachable by your agents, since upload URLs are served from it. If a reverse proxy allowlists paths, match the exact upload URL rather than a prefix (see the README).
+- Backlinks now include links with a `#heading` or `#^block` suffix and markdown links such as `[x](Note.md#Heading)`, so `get_note_metadata` may show more backlinks than before. The index rebuilds itself at startup.
+
 ## 0.10.0
 
 This release hardens the default Docker and docker-compose deployment and speeds up startup on large CouchDB vaults. **It contains breaking changes to the Docker/compose defaults** — see the upgrade note.

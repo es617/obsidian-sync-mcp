@@ -1,11 +1,14 @@
 import type { FastMCP } from "fastmcp";
 import { z } from "zod";
-import { makeDeepLink } from "./deeplink.js";
-import type { VaultBackend } from "./vault-backend.js";
+import type { NoteLink } from "./deeplink.js";
+import { FRONTMATTER } from "./parse.js";
+import { NoteExistsError, NoteNotFoundError, RevisionMismatchError, UpdateRetriesExhaustedError, type VaultBackend } from "./vault-backend.js";
 import type { SearchIndex } from "./search.js";
-import { isPathWritable } from "./write-scope.js";
+import { allowedActions, checkWrite, describeWriteScope, type WriteScope } from "./write-scope.js";
+import { refuseWrite } from "./vault-readscope.js";
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
+import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
 
 const debugLogging = process.env.LOG_LEVEL === "debug";
 
@@ -28,6 +31,222 @@ export function cleanSearchTerms(terms: string[] | undefined): string[] {
 
 const WRITE_TOOLS = ["write_note", "edit_note", "delete_note", "move_note"] as const;
 
+/**
+ * edit_note rounds when another writer changes the note between its read and
+ * its write (CouchDB mode): at least this many, then more until
+ * EDIT_MIN_RETRY_MS has passed or 5 x this many rounds have run, whichever
+ * comes first (on a fast database usually the round cap). write_note uses the
+ * same budget to replace an existing note. Edits queued on one server are
+ * written together (see Vault.updateNote), and every round reads and writes
+ * under the note's lock, so rounds are lost only to other instances. A
+ * write_note, move_note or delete_note of the note on this instance takes
+ * that lock ahead of edits still queued, so it can run before them (order,
+ * not rounds). A refused edit answers "Failed to edit note" and writes
+ * nothing; it is never silently dropped.
+ */
+export const EDIT_MAX_ATTEMPTS = 10;
+/** edit_note keeps retrying past EDIT_MAX_ATTEMPTS until this much time has passed or 5 x the attempts have run. */
+export const EDIT_MIN_RETRY_MS = 3000;
+
+export const NO_REVISIONS_MESSAGE =
+    "expected_revision needs CouchDB mode: this vault has no revisions. Nothing was written.";
+
+/** An edit that can't be applied to the note's current text. */
+export class EditRefused extends Error {}
+
+/** Apply one edit_note operation to a note's text; throws EditRefused when it can't be applied. */
+export function applyEdit(existing: string, op: "append" | "prepend" | "replace", newContent: string, oldText?: string): string {
+    if (op === "replace") {
+        if (!oldText) throw new EditRefused("old_text is required for replace operation.");
+        const idx = existing.indexOf(oldText);
+        if (idx === -1) throw new EditRefused("old_text not found in note.");
+        if (existing.indexOf(oldText, idx + 1) !== -1) {
+            throw new EditRefused("old_text matches multiple times. Provide a longer, unique string.");
+        }
+        return existing.slice(0, idx) + newContent + existing.slice(idx + oldText.length);
+    }
+    if (op === "prepend") {
+        // Insert after frontmatter if present
+        const fmMatch = existing.match(FRONTMATTER);
+        if (fmMatch) {
+            const afterFm = fmMatch[0].length;
+            const fm = fmMatch[0].endsWith("\n")
+                ? fmMatch[0]
+                : fmMatch[0] + (fmMatch[0].includes("\r\n") ? "\r\n" : "\n");
+            return fm + newContent + "\n" + existing.slice(afterFm);
+        }
+        return newContent + "\n" + existing;
+    }
+    return existing.endsWith("\n") ? existing + newContent : existing + "\n" + newContent;
+}
+
+export type WriteMode = "upsert" | "create" | "update";
+
+/**
+ * The write mode WRITE_FOLDERS allows for a whole-note write at `path`, or the
+ * refusal to show. Whether it creates or updates depends on the note existing,
+ * so the backend decides in the same step as the write.
+ */
+function chooseWriteMode(vault: VaultBackend, path: string, writeFolders: WriteScope): { mode: WriteMode } | { denied: string } {
+    const allow = allowedActions(path, writeFolders);
+    const canCreate = allow.has("create");
+    const canUpdate = allow.has("update");
+    const denied = refuseWrite(vault, path, canCreate || !canUpdate ? "create" : "update", writeFolders);
+    if (denied) return { denied };
+    return { mode: canCreate && canUpdate ? "upsert" : canCreate ? "create" : "update" };
+}
+
+/**
+ * The whole-note write of write_note (without expected_revision), shared with
+ * plugins so both answer alike: the mode WRITE_FOLDERS allows (only "create"
+ * with `createOnly`), edit_note's retry budget, and on success the search
+ * index updated. Returns null when saved, else the answer to give; nothing
+ * was written then.
+ */
+export async function writeNoteChecked(
+    vault: VaultBackend,
+    searchIndex: SearchIndex,
+    writeFolders: WriteScope,
+    path: string,
+    content: string,
+    createOnly = false,
+): Promise<string | null> {
+    let mode: WriteMode;
+    if (createOnly) {
+        const denied = refuseWrite(vault, path, "create", writeFolders);
+        if (denied) return denied;
+        mode = "create";
+    } else {
+        const choice = chooseWriteMode(vault, path, writeFolders);
+        if ("denied" in choice) return choice.denied;
+        mode = choice.mode;
+    }
+    let ok: boolean;
+    try {
+        // CouchDB mode replaces an existing note with a revision-checked put,
+        // retried within edit_note's budget.
+        ok = await vault.writeNote(path, content, { mode, maxAttempts: EDIT_MAX_ATTEMPTS, minRetryMs: EDIT_MIN_RETRY_MS });
+    } catch (err) {
+        if (err instanceof NoteExistsError) {
+            // Only "create" refuses an existing note: either the folder allows no update, or createOnly asked for it.
+            const denied = checkWrite(path, "update", writeFolders);
+            return denied ? `${denied} The note already exists; choose a new path.` : `Note already exists: ${path}`;
+        }
+        if (err instanceof NoteNotFoundError) return checkWrite(path, "create", writeFolders) ?? `Note not found: ${path}`;
+        if (err instanceof UpdateRetriesExhaustedError) {
+            return `Failed to write note: ${path} kept changing during ${err.attempts} attempts. Nothing was written; try again.`;
+        }
+        throw err;
+    }
+    if (!ok) return `Failed to write note: ${path}`;
+    searchIndex.update(path, content, Date.now());
+    return null;
+}
+
+/** A refused or failed write: the answer to give. Nothing was written. */
+export interface Refused {
+    refused: string;
+}
+
+/**
+ * Change a note's text with `apply`: edit_note's write path, shared with
+ * plugins. Checks WRITE_FOLDERS ("update"). In CouchDB mode the change is
+ * applied to the text it was read with and written only if the note is still
+ * at that revision (or at `expectedRevision`); when another writer got in
+ * between, `apply` runs again on the new text, so it must have no side
+ * effects. In local mode the note is read, changed and written back under
+ * its lock (LocalVault.editNote), never recreating a note deleted in
+ * between. `apply` throws EditRefused to refuse with its message; any other
+ * throw propagates. Updates the search index.
+ */
+export async function editNoteChecked(
+    vault: VaultBackend,
+    searchIndex: SearchIndex,
+    writeFolders: WriteScope,
+    path: string,
+    apply: (content: string) => string,
+    expectedRevision?: string,
+): Promise<Refused | { content: string; revision?: string }> {
+    const denied = refuseWrite(vault, path, "update", writeFolders);
+    if (denied) return { refused: denied };
+    if (vault.updateNote) {
+        try {
+            const { content, revision, attempts } = await vault.updateNote(path, apply, { expectedRevision, maxAttempts: EDIT_MAX_ATTEMPTS, minRetryMs: EDIT_MIN_RETRY_MS });
+            if (debugLogging && attempts > 1) console.log(`[tool] edit applied after ${attempts} attempts`);
+            searchIndex.update(path, content, Date.now());
+            return { content, revision };
+        } catch (err) {
+            if (err instanceof EditRefused) return { refused: err.message };
+            if (err instanceof NoteNotFoundError) return { refused: `Note not found: ${path}` };
+            if (err instanceof RevisionMismatchError) return { refused: describeMismatch(err) };
+            if (err instanceof UpdateRetriesExhaustedError) {
+                return { refused: `Failed to edit note: ${path} kept changing during ${err.attempts} attempts. Nothing was written; try again.` };
+            }
+            throw err;
+        }
+    }
+    if (expectedRevision !== undefined) return { refused: NO_REVISIONS_MESSAGE };
+    let content: string | false;
+    try {
+        content = await vault.editNote!(path, apply);
+    } catch (err) {
+        if (err instanceof EditRefused) return { refused: err.message };
+        if (err instanceof NoteNotFoundError) return { refused: `Note not found: ${path}` };
+        throw err;
+    }
+    if (content === false) return { refused: `Failed to edit note: ${path}` };
+    searchIndex.update(path, content, Date.now());
+    return { content };
+}
+
+/** delete_note's write path, shared with plugins. Returns null when deleted, else the answer to give. */
+export async function deleteNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, path: string): Promise<string | null> {
+    const denied = refuseWrite(vault, path, "delete", writeFolders);
+    if (denied) return denied;
+    // The sync layer reports success even when nothing existed at the
+    // path, so "Deleted" would claim a cleanup that never happened.
+    // readNote returns "" for an empty note and null only when absent.
+    const existing = await vault.readNote(path);
+    if (existing === null) return `Note not found: ${path}`;
+    if (!(await vault.deleteNote(path))) return `Failed to delete: ${path}`;
+    searchIndex.remove(path);
+    return null;
+}
+
+/** move_note's write path, shared with plugins. Returns null when moved, else the answer to give. */
+export async function moveNoteChecked(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, from: string, to: string): Promise<string | null> {
+    // A move deletes at the source and creates at the destination.
+    const denied = refuseWrite(vault, from, "delete", writeFolders) ?? refuseWrite(vault, to, "create", writeFolders);
+    if (denied) return denied;
+    const content = await vault.readNote(from);
+    let ok: boolean;
+    try {
+        ok = await vault.moveNote(from, to);
+    } catch (err) {
+        if (err instanceof NoteExistsError) return `A note already exists at ${to}. Choose another path.`;
+        throw err;
+    }
+    if (!ok) return `Failed to move: ${from} → ${to}`;
+    searchIndex.remove(from);
+    // content === "" is an empty-but-present note: keep it indexed at the new path.
+    if (content !== null) searchIndex.update(to, content, Date.now());
+    return null;
+}
+
+function describeMismatch(err: RevisionMismatchError): string {
+    return `Revision mismatch: ${err.path} is at revision ${err.current}, not ${err.expected}. Nothing was written; read the note again and reapply your change.`;
+}
+
+// Shaped like a CouchDB revision (`<generation>-<hex>`): the value is echoed in
+// the mismatch answer, so an empty, huge or multi-line value is refused here.
+const expectedRevisionParam = z
+    .string()
+    .min(1)
+    .max(100)
+    .regex(/^[1-9]\d*-[0-9a-f]+$/, "expected_revision must be a revision from read_note or get_note_metadata, like 12-3f9c...")
+    .optional()
+    .describe("Optional, CouchDB mode: the revision from read_note or get_note_metadata. The write only happens if the note is still at that revision; otherwise nothing is written and the current revision is returned.");
+
 // Claude Code persists any MCP tool result above ~50 000 characters to a file
 // and hands the model a 2 kB preview instead of the text. A tool can raise its
 // own threshold (hard ceiling 500 000) by declaring
@@ -43,21 +262,15 @@ export function registerTools(
     server: FastMCP,
     vault: VaultBackend,
     searchIndex: SearchIndex,
-    vaultName: string,
+    noteLink: NoteLink,
     readOnly = false,
-    writeFolders: string[] | null = null,
+    writeFolders: WriteScope = null,
     syncBeforeSearch?: SyncBeforeSearch,
 ) {
     if (readOnly) {
         console.log(`READ_ONLY mode: write tools disabled (${WRITE_TOOLS.join(", ")}).`);
-    } else if (writeFolders) {
-        console.log(`WRITE_FOLDERS: writes restricted to ${writeFolders.map((f) => f + "/").join(", ")}.`);
     }
-    const writeScopeNote = writeFolders
-        ? ` Writes are only allowed inside: ${writeFolders.map((f) => f + "/").join(", ")}.`
-        : "";
-    const denyWrite = (path: string) =>
-        `Write access denied: '${path}' is outside the writable folders (${writeFolders!.map((f) => f + "/").join(", ")}).`;
+    const writeScopeNote = describeWriteScope(writeFolders);
     const _addTool = server.addTool.bind(server);
     server.addTool = (tool: any) => {
         const original = tool.execute;
@@ -73,18 +286,21 @@ export function registerTools(
     server.addTool({
         name: "read_note",
         description:
-            "Read the content of a note from the Obsidian vault. Returns the markdown content and a deep link to open it in Obsidian.",
+            "Read the content of a note from the Obsidian vault. Returns the markdown content and a deep link to open it in Obsidian; in CouchDB mode also the note's revision, which write_note and edit_note accept as expected_revision.",
         _meta: { "anthropic/maxResultSizeChars": READ_NOTE_MAX_RESULT_SIZE_CHARS },
         parameters: z.object({
             path: z.string().describe("Vault-relative path to the note, e.g. 'daily/2026-03-23.md'"),
         }),
         execute: async ({ path }) => {
-            const content = await vault.readNote(path);
+            // Text and revision come from one fetch, so the revision names exactly this text.
+            const revised = vault.readNoteRevision ? await vault.readNoteRevision(path) : null;
+            const content = revised ? revised.content : await vault.readNote(path);
             if (content === null) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
-            return `[Open in Obsidian](${deepLink})\n\n---\n\n${content}`;
+            const deepLink = noteLink(path);
+            const revisionLine = revised ? `\nRevision: ${revised.revision}` : "";
+            return `[Open in Obsidian](${deepLink})${revisionLine}\n\n---\n\n${content}`;
         },
     });
 
@@ -95,16 +311,27 @@ export function registerTools(
         parameters: z.object({
             path: z.string().describe("Vault-relative path to the note, e.g. 'daily/2026-03-23.md'"),
             content: z.string().describe("Full markdown content for the note"),
+            expected_revision: expectedRevisionParam,
         }),
-        execute: async ({ path, content }) => {
-            if (!isPathWritable(path, writeFolders)) return denyWrite(path);
-            const ok = await vault.writeNote(path, content);
-            if (!ok) {
-                return `Failed to write note: ${path}`;
+        execute: async ({ path, content, expected_revision }) => {
+            if (expected_revision !== undefined) {
+                // A revision names an existing note, so this is an update.
+                const denied = refuseWrite(vault, path, "update", writeFolders);
+                if (denied) return denied;
+                if (!vault.updateNote) return NO_REVISIONS_MESSAGE;
+                try {
+                    const { revision } = await vault.updateNote(path, () => content, { expectedRevision: expected_revision });
+                    searchIndex.update(path, content, Date.now());
+                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${noteLink(path)})`;
+                } catch (err) {
+                    if (err instanceof RevisionMismatchError) return describeMismatch(err);
+                    if (err instanceof NoteNotFoundError) return `Note not found: ${path}`;
+                    throw err;
+                }
             }
-            searchIndex.update(path, content, Date.now());
-            const deepLink = makeDeepLink(vaultName, path);
-            return `Note saved: ${path}\n[Open in Obsidian](${deepLink})`;
+            const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
+            if (refused !== null) return refused;
+            return `Note saved: ${path}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -138,6 +365,7 @@ export function registerTools(
                 .describe("Max number of notes to return. Default 100."),
         }),
         execute: async ({ folder, name, tag, sort_by, modified_after, limit }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             // Use search index (works with encrypted vaults), fall back to vault
             let notes = searchIndex.listWithMtime(folder);
             let vaultTotal: number | null = searchIndex.size;
@@ -189,7 +417,7 @@ export function registerTools(
                 index,
             });
             const lines = capped.map((n) => {
-                const deepLink = makeDeepLink(vaultName, n.path);
+                const deepLink = noteLink(n.path);
                 const date = n.mtime ? new Date(n.mtime).toISOString().slice(0, 16) : "";
                 return `- ${date} [${n.path}](${deepLink})`;
             });
@@ -231,6 +459,7 @@ export function registerTools(
                 .describe(`Max hits to return, default and maximum ${SEARCH_MAX_HITS}.`),
         }),
         execute: async ({ terms, folder, tag, modified_after, limit }) => {
+            if (folder?.includes("\\")) return BACKSLASH_FOLDER_MESSAGE;
             const cleanTerms = cleanSearchTerms(terms);
             if (cleanTerms.length === 0) {
                 return "Give at least one term.";
@@ -257,7 +486,7 @@ export function registerTools(
             };
             const { hits, total } = searchIndex.search({ terms: cleanTerms, folder, tag, modifiedAfter, limit: cap });
             const query = describeQuery(cleanTerms);
-            return `${describeSync(status)}\n${describeHits(hits, total, query, (p) => makeDeepLink(vaultName, p))}`;
+            return `${describeSync(status)}\n${describeHits(hits, total, query, noteLink)}`;
         },
     });
 
@@ -326,50 +555,14 @@ export function registerTools(
                 .string()
                 .optional()
                 .describe("Required for replace operation. Exact text to find and replace. Must match exactly once."),
+            expected_revision: expectedRevisionParam,
         }),
-        execute: async ({ path, content: newContent, operation, old_text }) => {
-            if (!isPathWritable(path, writeFolders)) return denyWrite(path);
-            const existing = await vault.readNote(path);
-            if (existing === null) {
-                return `Note not found: ${path}`;
-            }
-
-            let updated: string;
+        execute: async ({ path, content: newContent, operation, old_text, expected_revision }) => {
             const op = operation ?? "append";
-
-            if (op === "replace") {
-                if (!old_text) {
-                    return "old_text is required for replace operation.";
-                }
-                const idx = existing.indexOf(old_text);
-                if (idx === -1) {
-                    return "old_text not found in note.";
-                }
-                if (existing.indexOf(old_text, idx + 1) !== -1) {
-                    return "old_text matches multiple times. Provide a longer, unique string.";
-                }
-                updated = existing.slice(0, idx) + newContent + existing.slice(idx + old_text.length);
-            } else if (op === "prepend") {
-                // Insert after frontmatter if present
-                const fmMatch = existing.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
-                if (fmMatch) {
-                    const afterFm = fmMatch[0].length;
-                    updated = existing.slice(0, afterFm) + newContent + "\n" + existing.slice(afterFm);
-                } else {
-                    updated = newContent + "\n" + existing;
-                }
-            } else {
-                // append
-                updated = existing.endsWith("\n") ? existing + newContent : existing + "\n" + newContent;
-            }
-
-            const ok = await vault.writeNote(path, updated);
-            if (!ok) {
-                return `Failed to edit note: ${path}`;
-            }
-            searchIndex.update(path, updated, Date.now());
-            const deepLink = makeDeepLink(vaultName, path);
-            return `Note edited (${op}): ${path}\n[Open in Obsidian](${deepLink})`;
+            const result = await editNoteChecked(vault, searchIndex, writeFolders, path, (existing) => applyEdit(existing, op, newContent, old_text), expected_revision);
+            if ("refused" in result) return result.refused;
+            const revisionLine = result.revision ? `\nRevision: ${result.revision}` : "";
+            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${noteLink(path)})`;
         },
     });
 
@@ -380,40 +573,22 @@ export function registerTools(
             path: z.string().describe("Vault-relative path to the note to delete"),
         }),
         execute: async ({ path }) => {
-            if (!isPathWritable(path, writeFolders)) return denyWrite(path);
-            // The sync layer reports success even when nothing existed at the
-            // path, so "Deleted" would claim a cleanup that never happened.
-            // readNote returns "" for an empty note and null only when absent.
-            const existing = await vault.readNote(path);
-            if (existing === null) return `Note not found: ${path}`;
-            const ok = await vault.deleteNote(path);
-            if (ok) searchIndex.remove(path);
-            return ok ? `Deleted: ${path}` : `Failed to delete: ${path}`;
+            return (await deleteNoteChecked(vault, searchIndex, writeFolders, path)) ?? `Deleted: ${path}`;
         },
     });
 
     if (!readOnly) server.addTool({
         name: "move_note",
         description:
-            "Move or rename a note. Use this to rename a note within the same folder, move it to a different folder, or both at once. Creates destination folders automatically." + writeScopeNote,
+            "Move or rename a note. Use this to rename a note within the same folder, move it to a different folder, or both at once. Creates destination folders automatically. Never replaces an existing note at the destination." + writeScopeNote,
         parameters: z.object({
             from: z.string().describe("Current path, e.g. 'daily/old-name.md'"),
             to: z.string().describe("New path, e.g. 'projects/new-name.md'"),
         }),
         execute: async ({ from, to }) => {
-            // Moving out of a folder deletes there; moving in writes there — both ends must be writable.
-            if (!isPathWritable(from, writeFolders)) return denyWrite(from);
-            if (!isPathWritable(to, writeFolders)) return denyWrite(to);
-            const content = await vault.readNote(from);
-            const ok = await vault.moveNote(from, to);
-            if (!ok) {
-                return `Failed to move: ${from} → ${to}`;
-            }
-            searchIndex.remove(from);
-            // content === "" is an empty-but-present note: keep it indexed at the new path.
-            if (content !== null) searchIndex.update(to, content, Date.now());
-            const deepLink = makeDeepLink(vaultName, to);
-            return `Moved: ${from} → ${to}\n[Open in Obsidian](${deepLink})`;
+            const refused = await moveNoteChecked(vault, searchIndex, writeFolders, from, to);
+            if (refused !== null) return refused;
+            return `Moved: ${from} → ${to}\n[Open in Obsidian](${noteLink(to)})`;
         },
     });
 
@@ -429,13 +604,17 @@ export function registerTools(
             if (!meta) {
                 return `Note not found: ${path}`;
             }
-            const deepLink = makeDeepLink(vaultName, path);
+            const deepLink = noteLink(path);
             const lines = [
                 `**${path}**`,
                 `Size: ${meta.size} bytes`,
                 `Created: ${new Date(meta.ctime).toISOString()}`,
                 `Modified: ${new Date(meta.mtime).toISOString()}`,
             ];
+            if (meta.revision) lines.push(`Revision: ${meta.revision}`);
+            if (meta.frontmatterError) {
+                lines.push(`\nFrontmatter: not read, it isn't valid YAML (${meta.frontmatterError})`);
+            }
             if (Object.keys(meta.frontmatter).length > 0) {
                 lines.push(`\nFrontmatter:`);
                 for (const [k, v] of Object.entries(meta.frontmatter)) {

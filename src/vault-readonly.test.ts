@@ -15,15 +15,31 @@ function fakeBackend(withRemote = false) {
         getMetadata: async (p) => { calls.push(`meta:${p}`); return null; },
         listNotes: async () => { calls.push("list"); return ["a.md"]; },
         listNotesWithMtime: async () => { calls.push("listMtime"); return [{ path: "a.md", mtime: 1 }]; },
+        writeAttachment: async (p) => { calls.push(`writeAtt:${p}`); return true; },
+        deleteAttachment: async (p) => { calls.push(`deleteAtt:${p}`); return true; },
+        moveAttachment: async (f, t) => { calls.push(`moveAtt:${f}->${t}`); return true; },
+        getAttachmentInfo: async (p) => { calls.push(`attInfo:${p}`); return null; },
     };
     if (withRemote) {
         backend.catchUp = async (since) => { calls.push(`catchUp:${since}`); return "42"; };
         backend.watchChanges = () => { calls.push("watch"); };
+        backend.readNoteRevision = async (p) => { calls.push(`readRev:${p}`); return { content: "content", revision: "1-a" }; };
+        backend.updateNote = async (p) => { calls.push(`update:${p}`); return { content: "x", revision: "2-b", attempts: 1 }; };
     }
     return { backend, calls };
 }
 
 describe("readOnlyVault", () => {
+    it("rejects attachment writes and delegates getAttachmentInfo", async () => {
+        const { backend, calls } = fakeBackend();
+        const ro = readOnlyVault(backend);
+        await assert.rejects(ro.writeAttachment("a.png", new Uint8Array([1])), { message: READ_ONLY_MESSAGE });
+        await assert.rejects(ro.deleteAttachment("a.png"), { message: READ_ONLY_MESSAGE });
+        await assert.rejects(ro.moveAttachment("a.png", "b.png"), { message: READ_ONLY_MESSAGE });
+        assert.equal(await ro.getAttachmentInfo("a.png"), null);
+        assert.deepEqual(calls, ["attInfo:a.png"]);
+    });
+
     it("rejects writeNote, deleteNote and moveNote without touching the backend", async () => {
         const { backend, calls } = fakeBackend();
         const ro = readOnlyVault(backend);
@@ -57,5 +73,15 @@ describe("readOnlyVault", () => {
         const ro = readOnlyVault(fakeBackend(false).backend);
         assert.equal(ro.catchUp, undefined);
         assert.equal(ro.watchChanges, undefined);
+        assert.equal(ro.readNoteRevision, undefined);
+        assert.equal(ro.updateNote, undefined);
+    });
+
+    it("delegates readNoteRevision and rejects updateNote without touching the backend", async () => {
+        const { backend, calls } = fakeBackend(true);
+        const ro = readOnlyVault(backend);
+        assert.deepEqual(await ro.readNoteRevision!("a.md"), { content: "content", revision: "1-a" });
+        await assert.rejects(ro.updateNote!("a.md", (c) => c), { message: READ_ONLY_MESSAGE });
+        assert.deepEqual(calls, ["readRev:a.md"]);
     });
 });

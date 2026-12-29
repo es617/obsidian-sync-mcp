@@ -5,13 +5,16 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { Hono } from "hono";
 import { LocalVault } from "./vault-local.js";
+import { readScopedVault } from "./vault-readscope.js";
+import { parseReadFolders } from "./read-scope.js";
 import { SearchIndex } from "./search.js";
+import { parseWriteFolders, type WriteScope } from "./write-scope.js";
 import { mountWebUI, signSession, verifySession, SESSION_COOKIE } from "./web.js";
 
 const PASSWORD = "s3cret";
 const BASE = "https://vault.example.com";
 
-async function setup(opts: { readOnly?: boolean; writeFolders?: string[] | null } = {}) {
+async function setup(opts: { readOnly?: boolean; writeFolders?: WriteScope } = {}) {
     const dir = await mkdtemp(join(tmpdir(), "web-test-"));
     await mkdir(join(dir, "Projects"), { recursive: true });
     await writeFile(join(dir, "Home.md"), "# Home\nSee [[Projects/Plan]] #start\n");
@@ -117,11 +120,14 @@ test("mutations need the custom header and a same-origin Origin", async () => {
 });
 
 test("invalid paths, READ_ONLY and WRITE_FOLDERS are enforced", async () => {
-    const { call } = await setup({ writeFolders: ["Projects"] });
+    const { call } = await setup({ writeFolders: parseWriteFolders("Projects,Inbox:create") });
     assert.equal((await call("GET", "/web/api/note?path=..%2Fetc.md")).status, 400);
     assert.equal((await call("GET", "/web/api/note?path=.obsidian%2Fx.md")).status, 400);
     assert.equal((await call("PUT", "/web/api/note", { path: "Home.md", content: "x" })).status, 403);
     assert.equal((await call("PUT", "/web/api/note", { path: "Projects/Plan.md", content: "x" })).status, 200);
+    assert.equal((await call("PUT", "/web/api/note", { path: "Inbox/New.md", content: "hi", create: true })).status, 200);
+    assert.equal((await call("PUT", "/web/api/note", { path: "Inbox/New.md", content: "edit" })).status, 403);
+    assert.equal((await call("DELETE", "/web/api/note?path=Inbox%2FNew.md")).status, 403);
     const ro = await setup({ readOnly: true });
     assert.equal((await ro.call("DELETE", "/web/api/note?path=Home.md")).status, 403);
     const note = await (await ro.call("GET", "/web/api/note?path=Home.md")).json();
@@ -143,4 +149,58 @@ test("static assets are served with a strict CSP", async () => {
         assert.match(res.headers.get("content-security-policy") ?? "", /script-src 'self'/);
     }
     assert.equal((await app.request(`${BASE}/web/assets/..%2Fpackage.json`)).status, 404);
+});
+
+test("READ_FOLDERS hides notes from web UI reads and writes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "web-readscope-test-"));
+    await mkdir(join(dir, "Projects"), { recursive: true });
+    await mkdir(join(dir, "Private"), { recursive: true });
+    await writeFile(join(dir, "Projects", "Plan.md"), "# Plan\n");
+    await writeFile(join(dir, "Private", "Secret.md"), "# Secret\n");
+    const readScope = parseReadFolders("Projects");
+    const local = new LocalVault(dir);
+    await local.init();
+    const vault = readScopedVault(local, readScope);
+    const index = new SearchIndex();
+    for (const n of await vault.listNotesWithMtime()) index.update(n.path, (await vault.readNote(n.path))!, n.mtime);
+    index.state = "ready";
+    const app = new Hono();
+    mountWebUI(app, { vault, searchIndex: index, vaultName: "Test", password: PASSWORD, baseUrl: BASE, readOnly: false, writeFolders: null });
+    const cookie = `${SESSION_COOKIE}=${signSession(PASSWORD, Date.now() + 60_000)}`;
+    const headers = { cookie, "x-obsidian-web": "1", origin: BASE, "content-type": "application/json" };
+    const list = await (await app.request(`${BASE}/web/api/notes`, { headers })).json();
+    assert.deepEqual(list.notes.map((n: any) => n.path), ["Projects/Plan.md"]);
+    assert.equal((await app.request(`${BASE}/web/api/note?path=Private%2FSecret.md`, { headers })).status, 404);
+    assert.equal(
+        (await app.request(`${BASE}/web/api/note`, { method: "PUT", headers, body: JSON.stringify({ path: "Private/Secret.md", content: "x" }) })).status,
+        403,
+    );
+});
+
+test("WEB_HOSTNAME serves only /web and redirects /, blocking /open and OAuth paths", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "web-host-test-"));
+    const vault = new LocalVault(dir);
+    await vault.init();
+    const index = new SearchIndex();
+    index.state = "ready";
+    const app = new Hono();
+    mountWebUI(app, {
+        vault,
+        searchIndex: index,
+        vaultName: "Test",
+        password: PASSWORD,
+        baseUrl: BASE,
+        webHostname: "notes.example.com",
+        readOnly: false,
+        writeFolders: null,
+    });
+    app.get("/open", (c) => c.text("open page"));
+    app.get("/.well-known/oauth-protected-resource", (c) => c.text("oauth"));
+
+    const root = await app.request("https://notes.example.com/", { headers: { host: "notes.example.com" } });
+    assert.equal(root.status, 302);
+    assert.equal(root.headers.get("location"), "/web/");
+    assert.equal((await app.request("https://notes.example.com/open", { headers: { host: "notes.example.com" } })).status, 404);
+    assert.equal((await app.request("https://notes.example.com/.well-known/oauth-protected-resource", { headers: { host: "notes.example.com" } })).status, 404);
+    assert.equal((await app.request("https://vault.example.com/open", { headers: { host: "vault.example.com" } })).status, 200);
 });

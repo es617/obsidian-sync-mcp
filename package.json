@@ -1,7 +1,7 @@
 {
     "name": "obsidian-sync-mcp",
     "mcpName": "io.github.es617/obsidian-sync-mcp",
-    "version": "0.10.0",
+    "version": "0.16.2",
     "description": "Give any AI agent access to your Obsidian vault over MCP",
     "type": "module",
     "license": "MIT",
@@ -36,16 +36,22 @@
         "dev": "tsx src/main.ts",
         "test": "node --import tsx --test 'src/**/*.test.ts'",
         "test:e2e": "node --import tsx --test test/e2e.test.ts",
-        "test:couchdb": "tsup test/couchdb-obfuscation.e2e.ts --out-dir .harness-tmp && node .harness-tmp/couchdb-obfuscation.e2e.js"
+        "test:couchdb": "tsup test/couchdb-obfuscation.e2e.ts --out-dir .harness-tmp && node .harness-tmp/couchdb-obfuscation.e2e.js",
+        "test:concurrency": "npm run build && node --import tsx test/concurrency.e2e.ts",
+        "test:session-lifecycle": "npm run build && node --import tsx test/session-lifecycle.e2e.ts",
+        "test:smoke": "npm run build && tsup test/smoke.e2e.ts --out-dir .harness-tmp && node .harness-tmp/smoke.e2e.js",
+        "test:vault-stub": "tsup test/vault-notes.stub.e2e.ts --out-dir .harness-tmp && node --test .harness-tmp/vault-notes.stub.e2e.js"
     },
     "dependencies": {
+        "@vrtmrz/value-store": "^0.1.0",
         "diff-match-patch": "^1.0.5",
         "dompurify": "^3.5.1",
         "fastmcp": "^3.34.0",
         "fflate": "^0.8.2",
+        "markdown-it": "15.0.3",
         "marked": "^18.4.0",
         "minimatch": "^10",
-        "octagonal-wheels": "^0.1.54",
+        "octagonal-wheels": "^0.1.56",
         "pouchdb-adapter-http": "^9.0.0",
         "pouchdb-core": "^9.0.0",
         "pouchdb-errors": "^9.0.0",
@@ -56,9 +62,11 @@
         "pouchdb-utils": "^9.0.0",
         "transform-pouch": "^2.0.0",
         "xxhash-wasm": "^1.0.2",
-        "zod": "^3"
+        "yaml": "2.9.1",
+        "zod": "^4.6.7"
     },
     "devDependencies": {
+        "@modelcontextprotocol/client": "2.4.0",
         "@types/node": "^22",
         "tsup": "^8",
         "tsx": "^4",

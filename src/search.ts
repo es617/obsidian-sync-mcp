@@ -9,9 +9,10 @@
 
 import { readFile, writeFile, mkdir, chmod } from "fs/promises";
 import { dirname } from "path";
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "crypto";
-import { parseFrontmatterAndLinks } from "./parse.js";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "crypto";
+import { PARSER_VERSION, parseFrontmatterAndLinks } from "./parse.js";
 import { isValidNotePath } from "./note-path.js";
+import { isValidAttachmentPath } from "./attachment-path.js";
 
 
 function encrypt(text: string, passphrase: string): string {
@@ -68,6 +69,11 @@ export function snippetAround(text: string, idx: number, len: number, context = 
     return (start > 0 ? "…" : "") + body + (end < text.length ? "…" : "");
 }
 
+export interface AttachmentEntry {
+    size: number;
+    mtime: number;
+}
+
 export class SearchIndex {
     private _state: IndexState = "building";
     private mtimes = new Map<string, number>();
@@ -79,6 +85,13 @@ export class SearchIndex {
     private content = new Map<string, string>();
     /** Frontmatter `title:` per path, when present — searched together with the path. */
     private titles = new Map<string, string>();
+    /**
+     * Hash of the text each note's tags, links and title were parsed from.
+     * Persisted, so the startup rebuild skips parsing notes that haven't changed.
+     */
+    private hashes = new Map<string, string>();
+    /** Binary attachments (path -> size and mtime). Metadata only: their bytes are never read for the index. */
+    private attachments = new Map<string, AttachmentEntry>();
     private saving = false;
     private _since: string = "";
     /** When `since` last advanced from a completed catch-up or a watcher change (ms), null before the first. */
@@ -86,9 +99,13 @@ export class SearchIndex {
     private persistPath: string | null;
     private passphrase: string | null;
 
-    constructor(persistPath?: string, passphrase?: string) {
+    /** Whether a file may be indexed at all (READ_FOLDERS). Checked wherever a path enters the index. */
+    private isReadable: (path: string) => boolean;
+
+    constructor(persistPath?: string, passphrase?: string, isReadable: (path: string) => boolean = () => true) {
         this.persistPath = persistPath ?? null;
         this.passphrase = passphrase ?? null;
+        this.isReadable = isReadable;
     }
 
     /** Load metadata from disk. */
@@ -100,14 +117,24 @@ export class SearchIndex {
                 raw = decrypt(raw, this.passphrase);
             }
             const data = JSON.parse(raw);
+            // Keys a newer path check refuses (e.g. Windows-style 'sub\x.md'
+            // saved before backslashes were refused) are dropped: listings and
+            // the startup prune never see them, so they would stay as ghosts.
+            // So are files READ_FOLDERS hides now but didn't when they were saved.
+            const isNote = (path: string) => isValidNotePath(path) && this.isReadable(path);
+            const saved = [data.mtimes, data.tags, data.links, data.hashes, data.titles, data.attachments];
+            const hadHidden = saved.some((entries) => Object.keys(entries ?? {}).some((p) => !this.isReadable(p)));
             for (const [path, mtime] of Object.entries(data.mtimes ?? {})) {
+                if (!isNote(path)) continue;
                 this.mtimes.set(path, mtime as number);
                 this.knownPaths.add(path);
             }
             for (const [path, t] of Object.entries(data.tags ?? {})) {
+                if (!isNote(path)) continue;
                 this.tags.set(path, t as string[]);
             }
             for (const [path, l] of Object.entries(data.links ?? {})) {
+                if (!isNote(path)) continue;
                 const targets = l as string[];
                 this.links.set(path, targets);
                 for (const target of targets) {
@@ -116,8 +143,21 @@ export class SearchIndex {
                     this.backlinks.get(key)!.add(path);
                 }
             }
+            // Hashes and titles from another parser version are dropped, so
+            // those notes are parsed again by the startup rebuild.
+            if (data.parser === PARSER_VERSION) {
+                for (const [path, h] of Object.entries(data.hashes ?? {})) if (isNote(path)) this.hashes.set(path, h as string);
+                for (const [path, t] of Object.entries(data.titles ?? {})) if (isNote(path)) this.titles.set(path, t as string);
+            }
+            for (const [path, v] of Object.entries(data.attachments ?? {})) {
+                if (!isValidAttachmentPath(path) || !this.isReadable(path)) continue;
+                const [size, mtime] = v as [number, number];
+                this.attachments.set(path, { size, mtime });
+            }
             if (data.since) this._since = data.since;
-            console.log(`Search metadata loaded from disk (${this.knownPaths.size} notes, since: ${this._since ? "yes" : "none"}).`);
+            console.log(`Search metadata loaded from disk (${this.knownPaths.size} notes, ${this.attachments.size} attachments, since: ${this._since ? "yes" : "none"}).`);
+            // Don't leave the hidden files' metadata on disk until the next save.
+            if (hadHidden) await this.saveToDisk();
             return this.knownPaths.size > 0;
         } catch {
             return false;
@@ -134,6 +174,10 @@ export class SearchIndex {
                 mtimes: Object.fromEntries(this.mtimes),
                 tags: Object.fromEntries(this.tags),
                 links: Object.fromEntries(this.links),
+                parser: PARSER_VERSION,
+                hashes: Object.fromEntries(this.hashes),
+                titles: Object.fromEntries(this.titles),
+                attachments: Object.fromEntries([...this.attachments].map(([p, a]) => [p, [a.size, a.mtime]])),
                 since: this._since,
             });
             if (this.passphrase) {
@@ -141,7 +185,8 @@ export class SearchIndex {
             }
             await writeFile(this.persistPath, data, { encoding: "utf-8", mode: 0o600 });
             await chmod(this.persistPath, 0o600);
-            console.log(`Search index saved to disk (${this.knownPaths.size} notes${this.passphrase ? ", encrypted" : ""}).`);
+            const att = this.attachments.size > 0 ? `, ${this.attachments.size} attachments` : "";
+            console.log(`Search index saved to disk (${this.knownPaths.size} notes${att}${this.passphrase ? ", encrypted" : ""}).`);
         } catch (err) {
             console.error("Failed to save search index:", err);
         } finally {
@@ -154,19 +199,28 @@ export class SearchIndex {
      * catch-up both write here without coordinating, so a write whose mtime is
      * not newer than the one recorded for text already held is skipped: a
      * stale copy can never replace a newer one. Mtimes loaded from disk carry
-     * no text, so the startup rebuild still fills them in.
+     * no text, so the startup rebuild still fills them in; when the text's
+     * hash matches the one saved, the saved tags, links and title are kept
+     * and the note isn't parsed again.
      */
     update(path: string, content: string, mtime?: number): void {
+        if (!this.isReadable(path)) return;
         if (mtime !== undefined && this.content.has(path) && mtime <= (this.mtimes.get(path) ?? -Infinity)) return;
-        if (this.knownPaths.has(path)) {
-            this.clearBacklinks(path);
-        }
+        const hash = createHash("sha1").update(content).digest("base64");
+        const unchanged = this.knownPaths.has(path) && this.hashes.get(path) === hash;
         this.knownPaths.add(path);
         if (mtime !== undefined) this.mtimes.set(path, mtime);
         // Same code path for the startup catch-up, the watcher and the
         // pre-search catch-up: whatever updates metadata also updates content.
         this.content.set(path, content);
+        if (unchanged) return;
+
+        this.clearBacklinks(path);
+        this.hashes.delete(path);
         const parsed = parseFrontmatterAndLinks(content);
+        if (parsed.frontmatterError) {
+            console.warn(`Frontmatter of ${path} is not valid YAML, so its properties and tags are ignored: ${parsed.frontmatterError}`);
+        }
         const title = parsed.frontmatter["title"];
         if (typeof title === "string" && title.trim().length > 0) {
             this.titles.set(path, title.trim());
@@ -188,6 +242,8 @@ export class SearchIndex {
         } else {
             this.links.delete(path);
         }
+        // Last, so the hash only ever vouches for metadata that was stored.
+        this.hashes.set(path, hash);
     }
 
     /** Remove a note from the index. */
@@ -198,6 +254,7 @@ export class SearchIndex {
             this.tags.delete(path);
             this.content.delete(path);
             this.titles.delete(path);
+            this.hashes.delete(path);
             this.clearBacklinks(path);
         }
     }
@@ -340,10 +397,67 @@ export class SearchIndex {
             .sort((a, b) => b.count - a.count);
     }
 
+    /** Record or update an attachment's size and mtime. */
+    updateAttachment(path: string, size: number, mtime: number): void {
+        if (!this.isReadable(path)) return;
+        this.attachments.set(path, { size, mtime });
+    }
+
+    removeAttachment(path: string): void {
+        this.attachments.delete(path);
+    }
+
+    /** Replace every attachment entry (local mode's startup scan). */
+    replaceAttachments(entries: Iterable<{ path: string; size: number; mtime: number }>): void {
+        this.attachments.clear();
+        for (const e of entries) this.updateAttachment(e.path, e.size, e.mtime);
+    }
+
+    clearAttachments(): void {
+        this.attachments.clear();
+    }
+
+    get attachmentCount(): number {
+        return this.attachments.size;
+    }
+
+    /** Indexed attachments, optionally under a folder, sorted by path. */
+    listAttachments(folder?: string): Array<{ path: string; size: number; mtime: number }> {
+        const prefix = folder && !folder.endsWith("/") ? folder + "/" : folder;
+        return [...this.attachments]
+            .filter(([p]) => !prefix || p.startsWith(prefix))
+            .map(([path, a]) => ({ path, size: a.size, mtime: a.mtime }))
+            .sort((a, b) => a.path.localeCompare(b.path));
+    }
+
+    /**
+     * Notes that embed or link each attachment, keyed by lowercased file name.
+     * Matched by name rather than full path because Obsidian resolves
+     * `![[shot.png]]` by name and relative markdown links vary; an ambiguous
+     * name therefore errs towards "referenced", the safe side when the answer
+     * decides what to clean up. Build once and look up many.
+     */
+    attachmentReferenceMap(): Map<string, Set<string>> {
+        const byName = new Map<string, Set<string>>();
+        for (const [target, sources] of this.backlinks) {
+            const name = target.slice(target.lastIndexOf("/") + 1);
+            if (!byName.has(name)) byName.set(name, new Set());
+            for (const s of sources) byName.get(name)!.add(s);
+        }
+        return byName;
+    }
+
+    /** Notes that embed or link the attachment at `path` (see attachmentReferenceMap). */
+    getAttachmentReferences(path: string, refs = this.attachmentReferenceMap()): string[] {
+        const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+        return [...(refs.get(name) ?? [])].sort();
+    }
+
     /** Clear all index data (for full rebuild after DB nuke). */
     clear(): void {
         const paths = Array.from(this.knownPaths);
         for (const p of paths) this.remove(p);
+        this.attachments.clear();
         this._since = "";
         this._state = "building";
     }

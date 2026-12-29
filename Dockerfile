@@ -1,7 +1,7 @@
 # MCP server image. This fork builds TypeScript inside the image (deployed on
 # Coolify straight from the repo), so it does not need a prebuilt dist/ from CI.
 # Base pinned by digest (multi-arch index for node:22-slim); bump it deliberately.
-ARG NODE_IMAGE=node:22-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
+ARG NODE_IMAGE=node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # ---- Build stage: compile src/ + lib/livesync-commonlib into dist/ ----
 FROM ${NODE_IMAGE} AS builder
